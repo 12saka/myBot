@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, BadGatewayException } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
@@ -44,7 +44,8 @@ export class NasdaqService {
       });
 
       if (!response.ok) {
-        throw new Error(`AI-Service returned HTTP ${response.status}`);
+        const errBody = await response.text().catch(() => '');
+        throw new Error(`AI-Service returned HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 200)}` : ''}`);
       }
 
       const data = await response.json();
@@ -77,8 +78,8 @@ export class NasdaqService {
 
       return data as NasdaqEngineOverviewData;
     } catch (err: any) {
-      this.logger.error(`Failed to fetch live overview from Python NASDAQ Engine: ${err.message}`);
-      throw new Error(`NASDAQ Engine Error: ${err.message}. Refusing to serve synthetic dummy data.`);
+      this.logger.error(`Failed to fetch live overview from Python NASDAQ Engine (${this.aiServiceUrl}): ${err.message}`);
+      throw new BadGatewayException(`NASDAQ Engine Error: ${err.message}`);
     }
   }
 
@@ -201,7 +202,7 @@ export class NasdaqService {
       return await response.json();
     } catch (err: any) {
       this.logger.error(`Failed to fetch NASDAQ accuracy audit: ${err.message}`);
-      throw new Error(`NASDAQ Accuracy Audit Error: ${err.message}`);
+      throw new BadGatewayException(`NASDAQ Accuracy Audit Error: ${err.message}`);
     }
   }
 

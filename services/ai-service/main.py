@@ -44,6 +44,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Mount independent NASDAQ (US100) Quantitative Engine router (/engines/nasdaq/*)
+try:
+    from engines.nasdaq_engine.router import router as nasdaq_router
+    app.include_router(nasdaq_router)
+    print("[AI-Service] OK: Mounted NASDAQ (US100) Engine router at /engines/nasdaq/*")
+except Exception as _nasdaq_err:
+    print(f"[AI-Service] ERROR: Failed to mount NASDAQ Engine router: {_nasdaq_err}")
+
 # Configure Google Gemini
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 gemini_client: Optional[genai.Client] = None
