@@ -7,7 +7,7 @@ import { NasdaqEngineOverviewData } from '@trademind/shared';
 @ApiTags('NASDAQ (US100) Quantitative Engine')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard)
-@Controller('api/v2/nasdaq')
+@Controller('nasdaq')
 export class NasdaqController {
   constructor(private readonly nasdaqService: NasdaqService) {}
 

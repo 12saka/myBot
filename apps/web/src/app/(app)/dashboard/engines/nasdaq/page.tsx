@@ -560,55 +560,87 @@ export default function NasdaqEngineDashboardPage() {
             </div>
           </div>
 
-          <div className="p-5 sm:p-6 rounded-3xl bg-[#0B0F17] border border-white/10 space-y-4">
+          <div className="p-5 sm:p-6 rounded-3xl bg-[#0B0F17] border border-cyan-500/20 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/5 pb-3">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                <Layers size={16} className="text-indigo-400" />
-                <span>Institutional Liquidity &amp; FVGs</span>
+                <Layers size={16} className="text-cyan-400" />
+                <span>Institutional Imbalances, Order Blocks &amp; Liquidity</span>
               </h3>
-              <span className="text-[10px] font-mono text-slate-500 uppercase">Session + Periodic</span>
+              <span className="text-[10px] font-mono text-slate-500 uppercase">15M SMC + Session</span>
             </div>
-            <div className="space-y-2">
-              {data?.nearest_liquidity_pools && data.nearest_liquidity_pools.length > 0 ? (
-                data.nearest_liquidity_pools.slice(0, 4).map((pool, idx) => (
-                  <div key={idx} className="p-3 rounded-xl bg-black/40 border border-white/5 flex items-center justify-between gap-2 text-xs">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-white font-mono">{pool.name}</span>
-                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/5 text-cyan-300 font-mono border border-white/10">
-                          {pool.pool_type}
+            <div className="space-y-3">
+              {/* Unmitigated Order Blocks (Gold Parity) */}
+              <div className="p-3.5 rounded-xl bg-black/40 border border-white/5">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-xs font-bold text-cyan-300">Unmitigated Order Blocks</span>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300">15M TF</span>
+                </div>
+                {data?.active_order_blocks && data.active_order_blocks.length > 0 ? (
+                  <div className="space-y-1.5 mt-2">
+                    {data.active_order_blocks.slice(0, 4).map((ob, idx) => (
+                      <div key={idx} className="flex items-center justify-between text-xs text-slate-300 font-mono">
+                        <span className={ob.polarity === 'BULLISH' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                          {ob.polarity} {ob.ob_type === 'BREAKER_BLOCK' ? 'BREAKER' : 'OB'}
                         </span>
+                        <span>${Number(ob.low).toFixed(2)} – ${Number(ob.high).toFixed(2)}</span>
                       </div>
-                      <span className="text-[10px] text-slate-500 font-mono">Density: {pool.resting_volume_estimate}%</span>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <span className="font-mono font-bold text-white">${pool.price.toFixed(2)}</span>
-                      <span className="text-[10px] text-slate-400 block font-mono">{pool.interaction_type}</span>
-                    </div>
+                    ))}
                   </div>
-                ))
-              ) : (
-                <p className="text-xs text-slate-500">Mapping liquidity zones...</p>
-              )}
+                ) : (
+                  <p className="text-xs text-slate-400">No active unmitigated order blocks in current price window.</p>
+                )}
+              </div>
 
-              <div className="pt-2 border-t border-white/5 space-y-1.5">
-                <span className="text-[10px] font-mono uppercase text-slate-500 font-bold">Top Ranked FVGs</span>
+              {/* Tactical Fair Value Gaps (Gold Parity) */}
+              <div className="p-3.5 rounded-xl bg-black/40 border border-white/5">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-xs font-bold text-emerald-400">Tactical Fair Value Gaps (FVG)</span>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400">ACTIVE</span>
+                </div>
                 {data?.active_fvgs && data.active_fvgs.length > 0 ? (
-                  data.active_fvgs.slice(0, 2).map((fvg, idx) => (
-                    <div key={idx} className="p-2.5 rounded-xl bg-cyan-950/20 border border-cyan-500/20 flex items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0">
-                        <span className="text-cyan-300 font-bold font-mono">{fvg.timeframe} {fvg.direction} FVG</span>
-                        <span className="text-[10px] text-slate-400 block font-mono truncate">
-                          ${fvg.bottom} – ${fvg.top} (CE: ${fvg.midpoint})
+                  <div className="space-y-1.5 mt-2">
+                    {data.active_fvgs.slice(0, 4).map((fvg, idx) => (
+                      <div key={idx} className="flex items-center justify-between gap-2 text-xs text-slate-300 font-mono">
+                        <span className={fvg.direction === 'BULLISH' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                          {fvg.timeframe} {fvg.direction} FVG
                         </span>
+                        <div className="flex items-center gap-2">
+                          <span>${Number(fvg.bottom).toFixed(2)} – ${Number(fvg.top).toFixed(2)}</span>
+                          <Badge variant="blue" size="sm" className="text-[10px]">
+                            {fvg.composite_quality_score}/100
+                          </Badge>
+                        </div>
                       </div>
-                      <Badge variant="blue" size="sm" className="font-mono text-xs shrink-0">
-                        {fvg.composite_quality_score}/100
-                      </Badge>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400">No active fair value gaps in current price window.</p>
+                )}
+              </div>
+
+              {/* Nearest Session & Periodic Liquidity Pools */}
+              <div className="pt-1 space-y-2">
+                <span className="text-[10px] font-mono uppercase text-slate-500 font-bold">Session &amp; Periodic Liquidity Pools</span>
+                {data?.nearest_liquidity_pools && data.nearest_liquidity_pools.length > 0 ? (
+                  data.nearest_liquidity_pools.slice(0, 4).map((pool, idx) => (
+                    <div key={idx} className="p-3 rounded-xl bg-black/40 border border-white/5 flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-white font-mono">{pool.name}</span>
+                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/5 text-cyan-300 font-mono border border-white/10">
+                            {pool.pool_type}
+                          </span>
+                        </div>
+                        <span className="text-[10px] text-slate-500 font-mono">Density: {pool.resting_volume_estimate}%</span>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span className="font-mono font-bold text-white">${pool.price.toFixed(2)}</span>
+                        <span className="text-[10px] text-slate-400 block font-mono">{pool.interaction_type}</span>
+                      </div>
                     </div>
                   ))
                 ) : (
-                  <p className="text-xs text-slate-500">No unmitigated Fair Value Gaps in active range.</p>
+                  <p className="text-xs text-slate-500">Mapping liquidity zones...</p>
                 )}
               </div>
             </div>
