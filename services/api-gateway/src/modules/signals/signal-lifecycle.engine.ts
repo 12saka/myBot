@@ -164,7 +164,10 @@ export function replaySignalLifecycle(input: LifecycleInput, bars: LifecycleBar[
     .filter(b => b && isFinite(b.high) && isFinite(b.low) && b.time >= input.processFromTime)
     .sort((a, b) => a.time - b.time);
 
-  for (const bar of sorted) {
+  const LIMIT_FILL_PENETRATION = 0.15; // Require 1.5 pips real trade-through so broker-feed grazing touches never fake a fill
+
+  for (let barIdx = 0; barIdx < sorted.length; barIdx++) {
+    const bar = sorted[barIdx];
     nextFrom = bar.time + input.barMs;
     const askHigh = bar.high + spread;
     const askLow = bar.low + spread;
@@ -182,12 +185,25 @@ export function replaySignalLifecycle(input: LifecycleInput, bars: LifecycleBar[
       if (isMarket) {
         fill = dir === 1 ? askOpen : bar.open;
       } else if (isStop) {
-        if (dir === 1 && askHigh >= input.entryPrice) fill = Math.max(input.entryPrice, askOpen);
-        if (dir === -1 && bar.low <= input.entryPrice) fill = Math.min(input.entryPrice, bar.open);
+        if (dir === 1 && askHigh >= input.entryPrice + LIMIT_FILL_PENETRATION) fill = Math.max(input.entryPrice, askOpen);
+        if (dir === -1 && bar.low <= input.entryPrice - LIMIT_FILL_PENETRATION) fill = Math.min(input.entryPrice, bar.open);
       } else {
-        // LIMIT: Buy at ask <= limit, Sell at bid >= limit
-        if (dir === 1 && askLow <= input.entryPrice) fill = askOpen <= input.entryPrice ? askOpen : input.entryPrice;
-        if (dir === -1 && bar.high >= input.entryPrice) fill = bar.open >= input.entryPrice ? bar.open : input.entryPrice;
+        // LIMIT: Guard against stale/mispriced limit orders where price was ALREADY past entry on the very first bar
+        if (barIdx === 0) {
+          const alreadyPastLimit = dir === 1
+            ? (askOpen <= input.entryPrice)
+            : (bar.open >= input.entryPrice);
+          if (alreadyPastLimit) {
+            return finish('ORDER_EXPIRED', bar.time, dir === 1 ? askOpen : bar.open, 'UNFILLED', 'LIMIT_ALREADY_BREACHED_AT_CREATION', null);
+          }
+        }
+        // LIMIT: Buy fills only when Ask trades strictly through limit; Sell fills only when Bid trades strictly through limit
+        if (dir === 1 && askLow <= input.entryPrice - LIMIT_FILL_PENETRATION) {
+          fill = askOpen <= input.entryPrice ? askOpen : input.entryPrice;
+        }
+        if (dir === -1 && bar.high >= input.entryPrice + LIMIT_FILL_PENETRATION) {
+          fill = bar.open >= input.entryPrice ? bar.open : input.entryPrice;
+        }
       }
 
       if (fill === null) {
@@ -262,7 +278,9 @@ export function replaySignalLifecycle(input: LifecycleInput, bars: LifecycleBar[
         if (tp1Hit) {
           bankedR += partial * rOf(input.tp1);
           remaining = 1 - partial;
-          currentStop = filledPrice!;
+          if (dir * (filledPrice! - currentStop) > 0) {
+            currentStop = filledPrice!;
+          }
           state = 'PARTIALLY_FILLED';
           events.push({ type: 'TP1_PARTIAL', time: bar.time, price: round2(input.tp1) });
           if (tp2Hit) {
@@ -302,21 +320,7 @@ export function replaySignalLifecycle(input: LifecycleInput, bars: LifecycleBar[
           }
         }
 
-        // Phase 4 Defensive Rule 4: Early Structural Invalidation Cut (~ -0.40R to -0.50R)
-        // Strictly applies during initial trade validation before +1.2R breakeven shield is reached:
-        if (filledPrice && plannedRisk > 0 && !filledThisBar && runningMfeR < 1.20 && dir * (currentStop - filledPrice) < 0) {
-          const adverseCloseDist = dir === 1 ? (filledPrice - bar.close) : (bar.close - filledPrice);
-          const adverseCloseR = adverseCloseDist / plannedRisk;
-          const isAdverseBody = dir === 1
-            ? (bar.close < bar.open && (bar.open - bar.close) >= 0.20 * plannedRisk)
-            : (bar.close > bar.open && (bar.close - bar.open) >= 0.20 * plannedRisk);
-          
-          if (adverseCloseR >= 0.45 && isAdverseBody) {
-            const exitPx = dir === 1 ? bar.close : askClose;
-            return finish('EARLY_INVALIDATION_EXIT', bar.time, exitPx, 'SL_HIT', 'EARLY_STRUCTURAL_INVALIDATION_CUT', round2(rOf(exitPx)));
-          }
-        }
-
+        // NOTE: Premature -0.45R 1M early-cut removed — trades must only record SL_HIT when the actual structural Stop Loss is reached.
         continue;
       }
 

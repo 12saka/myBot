@@ -20,6 +20,8 @@ interface QuickTradeWidgetProps {
     tp1: number;
     tp2: number;
     direction: 'BUY' | 'SELL' | 'WAIT';
+    orderType?: string;
+    riskPercent?: number;
     strategy: string;
     confidence: number;
   };
@@ -42,6 +44,7 @@ export function QuickTradeWidget({
   const [quantity, setQuantity] = useState('');
   const [limitPrice, setLimitPrice] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [walletBalance, setWalletBalance] = useState<number | null>(null);
 
   // Switch between AI signal parameters and Manual trade parameters
   const [tradeMode, setTradeMode] = useState<'MANUAL' | 'AI'>(aiSignal ? 'AI' : 'MANUAL');
@@ -51,24 +54,68 @@ export function QuickTradeWidget({
     setSymbol(cleanDefault);
     setDirection(defaultDirection);
     setTradeMode(aiSignal ? 'AI' : 'MANUAL');
+    if (aiSignal?.orderType) {
+      setOrderType(aiSignal.orderType.includes('MARKET') ? 'MARKET' : 'LIMIT');
+    }
   }, [cleanDefault, defaultDirection, aiSignal]);
+
+  // Load real user wallet balance whenever modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+    apiFetch<any>('/api/v2/wallet')
+      .then((res) => {
+        if (res && typeof res.balance === 'number') {
+          setWalletBalance(res.balance);
+        }
+      })
+      .catch(() => setWalletBalance(null));
+  }, [isOpen]);
 
   // Find live price from market store tickers list
   const activeTicker = tickers.find(
     (t) =>
       t.symbol.toUpperCase() === symbol.toUpperCase() ||
       t.symbol.toUpperCase() === `${symbol.toUpperCase()}/USD` ||
-      t.symbol.toUpperCase().replace('/USD', '') === symbol.toUpperCase()
+      t.symbol.toUpperCase().replace('/USD', '') === symbol.toUpperCase() ||
+      (symbol.toUpperCase() === 'GOLD' && t.symbol.toUpperCase() === 'XAU/USD')
   );
 
   const currentPrice = activeTicker && activeTicker.price > 0 ? activeTicker.price : 0;
 
-  // Compute total cost based on execution mode
+  // Instrument margin & commission rules (100% unified with backend PortfolioController)
+  const isLeveragedCfd = ['GOLD', 'XAU', 'XAUUSD', 'XAU/USD', 'EUR/USD', 'GBP/USD', 'USD/JPY', 'US100', 'US30', 'SPX500', 'DAX40', 'OIL'].includes(symbol.toUpperCase());
+  const leverage = isLeveragedCfd ? 100 : 1;
+  const commissionRate = isLeveragedCfd ? 0.0 : 0.001;
+
+  // Compute total cost & margin based on execution mode
   const executionPrice = tradeMode === 'AI' && aiSignal
     ? aiSignal.entry
     : (orderType === 'LIMIT' ? Number(limitPrice) || currentPrice : currentPrice);
 
   const estimatedCost = (Number(quantity) || 0) * executionPrice;
+  const requiredMargin = estimatedCost / leverage;
+  const estimatedCommission = estimatedCost * commissionRate;
+
+  const effectiveAiOrderType: 'MARKET' | 'LIMIT' =
+    aiSignal?.orderType && aiSignal.orderType.includes('MARKET') ? 'MARKET' : 'LIMIT';
+
+  // Auto-calculate Phase 1 risk-sized quantity (in oz / units) from real wallet balance & SL distance
+  const handleAutoSizePhase1 = () => {
+    if (!aiSignal || !walletBalance || walletBalance <= 0) {
+      toast.error('Available wallet balance is $0.00. Deposit funds first to auto-size.');
+      return;
+    }
+    const slDist = Math.abs((aiSignal.entry || 0) - (aiSignal.stopLoss || 0));
+    if (slDist <= 0) {
+      toast.error('Signal Stop Loss distance is unavailable.');
+      return;
+    }
+    const riskPct = aiSignal.riskPercent ?? 0.25;
+    const riskUsd = walletBalance * (riskPct / 100);
+    // 1 oz of Gold moves $1 per $1 price move, so unitsOz = riskUsd / slDist
+    const unitsOz = Math.max(0.01, parseFloat((riskUsd / slDist).toFixed(2)));
+    setQuantity(String(unitsOz));
+  };
 
   // Handle order submissions
   const handleSubmit = async (e: React.FormEvent) => {
@@ -85,15 +132,13 @@ export function QuickTradeWidget({
     }
 
     setIsSubmitting(true);
-    const token = localStorage.getItem('trademind_token');
 
     try {
-      // The gateway stores crypto market data as BTC/ETH/SOL, while the UI can display BTC/USD.
       const backendSymbol = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP'].includes(symbol)
         ? symbol
         : symbol;
 
-      const oType = tradeMode === 'AI' ? 'LIMIT' : orderType;
+      const oType = tradeMode === 'AI' ? effectiveAiOrderType : orderType;
       const payload: any = {
         symbol: backendSymbol,
         direction: tradeMode === 'AI' && aiSignal ? aiSignal.direction : direction,
@@ -102,9 +147,9 @@ export function QuickTradeWidget({
         price: tradeMode === 'AI' && aiSignal ? aiSignal.entry : (orderType === 'LIMIT' ? Number(limitPrice) : undefined),
       };
 
-      if (oType !== 'MARKET') {
-        payload.stopLoss = tradeMode === 'AI' && aiSignal ? aiSignal.stopLoss : undefined;
-        payload.takeProfit = tradeMode === 'AI' && aiSignal ? aiSignal.tp1 : undefined;
+      if (tradeMode === 'AI' && aiSignal) {
+        if (aiSignal.stopLoss > 0) payload.stopLoss = aiSignal.stopLoss;
+        if (aiSignal.tp1 > 0) payload.takeProfit = aiSignal.tp1;
       }
 
       const data = await apiFetch<any>('/api/v2/portfolio/order', {
@@ -113,10 +158,13 @@ export function QuickTradeWidget({
       });
 
       const execPrice = Number(data?.executionPrice ?? payload.price ?? 0);
-      const cost = Number(data?.totalCost ?? execPrice * Number(quantity));
+      const marginUsed = Number(data?.requiredMargin ?? (execPrice * Number(quantity)) / leverage);
+      const isPending = data?.status === 'PENDING' || oType === 'LIMIT';
 
       toast.success(
-        `Order Placed: ${data?.direction || payload.direction || direction} ${quantity} ${symbol} @ $${execPrice.toLocaleString(undefined, { minimumFractionDigits: 2 })} (Total: $${cost.toLocaleString(undefined, { minimumFractionDigits: 2 })})`
+        isPending
+          ? `Pending ${payload.direction} LIMIT Order Placed: ${quantity} ${symbol} @ $${execPrice.toLocaleString(undefined, { minimumFractionDigits: 2 })} (SL/TP Attached • Margin Req: $${marginUsed.toFixed(2)})`
+          : `Market Order Filled: ${data?.direction || payload.direction || direction} ${quantity} ${symbol} @ $${execPrice.toLocaleString(undefined, { minimumFractionDigits: 2 })} (Margin: $${marginUsed.toFixed(2)})`
       );
 
       setQuantity('');
@@ -234,26 +282,40 @@ export function QuickTradeWidget({
                         <span className="font-bold text-purple-400">{aiSignal.confidence}% Probability</span>
                       </div>
                       <div className="flex justify-between">
+                        <span>Execution Mode</span>
+                        <span className="font-bold text-amber-300">
+                          {effectiveAiOrderType === 'LIMIT' ? 'PENDING LIMIT (SL/TP Attached)' : 'MARKET FILL'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
                         <span>Leverage Applied</span>
-                        <span className="font-bold text-slate-300">1:100</span>
+                        <span className="font-bold text-slate-300">1:{leverage}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>Your Available Wallet Balance</span>
+                        <span className="font-mono font-bold text-cyan-300">
+                          {walletBalance !== null ? `$${walletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—'}
+                        </span>
                       </div>
                       {quantity && Number(quantity) > 0 && (
                         <>
                           <div className="flex justify-between border-t border-white/5 pt-1.5">
                             <span>Estimated Position Value</span>
                             <span className="font-mono font-bold text-white">
-                              ${((Number(quantity) || 0) * aiSignal.entry).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              ${estimatedCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                             </span>
                           </div>
                           <div className="flex justify-between">
-                            <span>Required Margin (1%)</span>
+                            <span>Required Margin ({isLeveragedCfd ? '1%' : '100%'})</span>
                             <span className="font-mono font-bold text-purple-300">
-                              ${(((Number(quantity) || 0) * aiSignal.entry) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              ${requiredMargin.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                             </span>
                           </div>
                           <div className="flex justify-between">
                             <span>Broker Execution Fee</span>
-                            <span className="font-bold text-emerald-400">FREE ($0.00 Commission)</span>
+                            <span className="font-bold text-emerald-400">
+                              {isLeveragedCfd ? '$0.00 (Spread Only)' : `$${estimatedCommission.toFixed(2)} (0.1%)`}
+                            </span>
                           </div>
                         </>
                       )}
@@ -262,7 +324,20 @@ export function QuickTradeWidget({
 
                   {/* Quantity Input */}
                   <div>
-                    <label className="block text-[10px] uppercase font-bold text-slate-500 tracking-wider mb-1.5">Trade Quantity</label>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-[10px] uppercase font-bold text-slate-500 tracking-wider">
+                        Trade Quantity ({isLeveragedCfd && symbol.toUpperCase() === 'GOLD' ? 'Ounces / Units' : symbol})
+                      </label>
+                      {walletBalance !== null && walletBalance > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleAutoSizePhase1}
+                          className="text-[10px] font-mono font-bold text-amber-400 hover:text-amber-300 underline cursor-pointer"
+                        >
+                          Auto-Size ({aiSignal.riskPercent ?? 0.25}% Risk)
+                        </button>
+                      )}
+                    </div>
                     <div className="relative">
                       <input
                         type="number"
@@ -386,12 +461,14 @@ export function QuickTradeWidget({
               {/* Estimations summary card */}
               <div className="p-3 rounded-xl border border-white/5 bg-white/2 space-y-2">
                 <div className="flex justify-between text-[10px] text-slate-400">
-                  <span>Estimated Total cost:</span>
-                  <span className="font-bold text-white font-mono">${estimatedCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                  <span>{isLeveragedCfd ? 'Required Margin (1:100):' : 'Estimated Total Cost:'}</span>
+                  <span className="font-bold text-white font-mono">
+                    ${(isLeveragedCfd ? requiredMargin : estimatedCost).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>
                 </div>
                 <div className="flex justify-between text-[9px] text-slate-500">
-                  <span>Commission Fee (0.1%):</span>
-                  <span>${(estimatedCost * 0.001).toFixed(2)}</span>
+                  <span>{isLeveragedCfd ? 'Commission (Spread-Only CFD):' : 'Commission Fee (0.1%):'}</span>
+                  <span>${estimatedCommission.toFixed(2)}</span>
                 </div>
               </div>
 

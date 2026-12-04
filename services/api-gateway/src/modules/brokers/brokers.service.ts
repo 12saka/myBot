@@ -119,8 +119,8 @@ export class BrokersService {
     const accountType = (body.accountType || 'LIVE').toUpperCase();
     const platform = (body.platform || 'MT5').toUpperCase();
 
-    // Initial balances based on demo vs live
-    const initialBalance = accountType === 'DEMO' ? 10000.00 : 100.00;
+    // Demo accounts initialize with $10,000 paper equity; live accounts start at $0.00 until real broker balance sync completes (zero fake $100)
+    const initialBalance = accountType === 'DEMO' ? 10000.00 : 0.00;
 
     const account = await this.prisma.brokerAccount.create({
       data: {

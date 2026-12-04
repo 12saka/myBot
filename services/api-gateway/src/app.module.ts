@@ -21,6 +21,7 @@ import { StrategiesModule } from './modules/strategies/strategies.module';
 import { AutomationModule } from './modules/automation/automation.module';
 import { AdminModule } from './modules/admin/admin.module';
 import { InstructorModule } from './modules/instructor/instructor.module';
+import { NasdaqModule } from './modules/nasdaq/nasdaq.module';
 
 @Module({
   imports: [
@@ -34,6 +35,7 @@ import { InstructorModule } from './modules/instructor/instructor.module';
     MarketsModule,
     PortfolioModule,
     SignalsModule,
+    NasdaqModule,
     WalletModule,
     SubscriptionModule,
     CopilotModule,

@@ -177,8 +177,11 @@ export class PortfolioController {
     const userPayload = req.user as any;
     const rawSymbol = dto.symbol.toUpperCase().trim();
     const isCryptoShort = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP'].includes(rawSymbol);
-    const dbSymbol = isCryptoShort ? `${rawSymbol}/USD` : rawSymbol;
+    const isGoldSym = ['GOLD', 'XAU', 'XAUUSD', 'XAU/USD'].includes(rawSymbol);
+    const dbSymbol = isGoldSym ? 'XAU/USD' : isCryptoShort ? `${rawSymbol}/USD` : rawSymbol;
     const symbol = dbSymbol;
+    const isLeveragedCfd = isGoldSym || ['EUR/USD', 'GBP/USD', 'USD/JPY', 'US100', 'US30', 'SPX500', 'DAX40', 'OIL'].includes(dbSymbol);
+    const leverage = isLeveragedCfd ? 100 : 1;
 
     // 1. Fetch User details, Wallet, and Risk Profiles
     const user = await this.prisma.user.findUnique({
@@ -212,30 +215,41 @@ export class PortfolioController {
       });
     }
 
-    // 4. Fetch execution price from MarketData
+    // 4. Fetch execution price from MarketData (LIMIT orders honor planned limit price; MARKET uses live Bid/Ask)
     let market = await this.prisma.marketData.findUnique({ where: { symbol: dbSymbol } });
     if (!market) {
       market = await this.prisma.marketData.findUnique({ where: { symbol: rawSymbol } });
     }
 
-    const executionPrice = market
-      ? dto.direction === 'BUY' ? market.askPrice : market.bidPrice
-      : dto.price;
+    const executionPrice = dto.type === 'LIMIT'
+      ? Number(dto.price || 0)
+      : (market
+          ? (dto.direction === 'BUY' ? market.askPrice : market.bidPrice)
+          : Number(dto.price || 0));
 
     if (!executionPrice || executionPrice <= 0) {
       throw new BadRequestException(`Live market price unavailable for ${rawSymbol}. Please try again shortly.`);
     }
 
-    const totalCost = dto.quantity * executionPrice;
+    const totalCost = parseFloat((dto.quantity * executionPrice).toFixed(2));
+    const requiredMargin = parseFloat((totalCost / leverage).toFixed(2));
+    const commission = isLeveragedCfd ? 0.0 : parseFloat((totalCost * 0.001).toFixed(2));
 
-    // 5. Check leverage and wallet balance (for BUY orders)
-    if (dto.direction === 'BUY' && user.wallet.balance < totalCost) {
-      throw new BadRequestException(`Insufficient wallet balance. Cost: ${totalCost} USD, Balance: ${user.wallet.balance} USD.`);
+    // 5. Margin / Balance Validation (Leveraged CFDs allow both BUY and SELL against 1% required margin)
+    if (isLeveragedCfd) {
+      if (user.wallet.balance < requiredMargin) {
+        throw new BadRequestException(
+          `Insufficient margin balance. Required Margin (1:${leverage}): $${requiredMargin.toFixed(2)} USD, Available Balance: $${user.wallet.balance.toFixed(2)} USD.`
+        );
+      }
+    } else if (dto.direction === 'BUY' && user.wallet.balance < totalCost) {
+      throw new BadRequestException(`Insufficient wallet balance. Cost: $${totalCost.toFixed(2)} USD, Balance: $${user.wallet.balance.toFixed(2)} USD.`);
     }
 
-    // 6. Execute Order & Update assets in a single Transaction
+    // 6. Execute Order cleanly in a single Transaction (LIMIT stays PENDING; MARKET fills immediately)
     return this.prisma.$transaction(async (tx) => {
-      // Create Pending Order
+      const isPendingLimit = dto.type === 'LIMIT';
+
       const order = await tx.order.create({
         data: {
           portfolioId: portfolio.id,
@@ -244,11 +258,31 @@ export class PortfolioController {
           type: dto.type,
           quantity: dto.quantity,
           price: executionPrice,
-          status: 'FILLED', // Auto-fill in dev
+          stopLoss: dto.stopLoss ?? null,
+          takeProfit: dto.takeProfit ?? null,
+          status: isPendingLimit ? 'PENDING' : 'FILLED',
         },
       });
 
-      // Create execution Trade record
+      if (isPendingLimit) {
+        // Pending LIMIT orders do NOT fake-fill or debit cash before price reaches the limit level
+        return {
+          message: `Pending ${dto.direction} LIMIT order placed @ $${executionPrice.toFixed(2)} (SL: ${order.stopLoss ? `$${order.stopLoss.toFixed(2)}` : 'None'}, TP: ${order.takeProfit ? `$${order.takeProfit.toFixed(2)}` : 'None'}).`,
+          orderId: order.id,
+          status: 'PENDING',
+          direction: dto.direction,
+          symbol,
+          executionPrice,
+          totalCost,
+          requiredMargin,
+          leverage,
+          commission,
+          stopLoss: order.stopLoss,
+          takeProfit: order.takeProfit,
+        };
+      }
+
+      // MARKET order execution: record Trade, reserve margin / update balance, and update holdings
       await tx.trade.create({
         data: {
           portfolioId: portfolio.id,
@@ -257,12 +291,14 @@ export class PortfolioController {
           direction: dto.direction,
           quantity: dto.quantity,
           executionPrice,
-          commission: totalCost * 0.001, // 0.1% fee
+          commission,
         },
       });
 
-      // Update wallet balance
-      const balanceChange = dto.direction === 'BUY' ? -totalCost : totalCost;
+      const balanceChange = isLeveragedCfd
+        ? -(requiredMargin + commission)
+        : (dto.direction === 'BUY' ? -(totalCost + commission) : (totalCost - commission));
+
       await tx.wallet.update({
         where: { id: user.wallet!.id },
         data: {
@@ -270,12 +306,35 @@ export class PortfolioController {
         },
       });
 
-      // Update asset holdings in portfolio
+      // Update asset holdings in portfolio (CFDs allow both long (+) and short (-) positions)
       const asset = await tx.asset.findFirst({
         where: { portfolioId: portfolio.id, symbol },
       });
 
-      if (dto.direction === 'BUY') {
+      if (isLeveragedCfd) {
+        const signedDelta = dto.direction === 'BUY' ? dto.quantity : -dto.quantity;
+        if (asset) {
+          const newQty = parseFloat((asset.quantity + signedDelta).toFixed(4));
+          if (Math.abs(newQty) < 0.0001) {
+            await tx.asset.delete({ where: { id: asset.id } });
+          } else {
+            await tx.asset.update({
+              where: { id: asset.id },
+              data: { quantity: newQty, averagePrice: executionPrice, currentPrice: executionPrice },
+            });
+          }
+        } else {
+          await tx.asset.create({
+            data: {
+              portfolioId: portfolio.id,
+              symbol,
+              quantity: signedDelta,
+              averagePrice: executionPrice,
+              currentPrice: executionPrice,
+            },
+          });
+        }
+      } else if (dto.direction === 'BUY') {
         if (asset) {
           const newQty = asset.quantity + dto.quantity;
           const newAvg = ((asset.quantity * asset.averagePrice) + totalCost) / newQty;
@@ -295,7 +354,7 @@ export class PortfolioController {
           });
         }
       } else {
-        // SELL
+        // Spot SELL
         if (!asset || asset.quantity < dto.quantity) {
           throw new BadRequestException(`Insufficient asset quantity. Trying to sell ${dto.quantity} ${symbol}, but holding only ${asset ? asset.quantity : 0}.`);
         }
@@ -312,12 +371,18 @@ export class PortfolioController {
       }
 
       return {
-        message: 'Order filled successfully.',
+        message: 'Market order filled successfully.',
         orderId: order.id,
+        status: 'FILLED',
         direction: dto.direction,
         symbol,
         executionPrice,
         totalCost,
+        requiredMargin,
+        leverage,
+        commission,
+        stopLoss: order.stopLoss,
+        takeProfit: order.takeProfit,
       };
     });
   }
@@ -383,50 +448,61 @@ export class PortfolioController {
         dailyReturns.push(diff / prev);
       }
     }
-    const winRate = perfRecords.length > 1 ? ((positiveDays / (perfRecords.length - 1)) * 100).toFixed(1) : '65.0';
+    const winRate = perfRecords.length > 1
+      ? ((positiveDays / (perfRecords.length - 1)) * 100).toFixed(1)
+      : '0.0';
 
-    // Signals followed (orders that were executed)
+    // Signals followed (orders that were placed or executed)
     const signalsFollowed = await this.prisma.order.count({
       where: {
         ...(userId ? { portfolio: { userId } } : {}),
-        status: 'FILLED',
+        status: { in: ['FILLED', 'PENDING'] },
       },
     });
 
-    // AI accuracy: signals where direction matched price movement
+    // AI accuracy: strictly computed from genuinely filled, closed signals with verified outcomes (zero fake defaults)
     const recentSignals = await this.prisma.signal.findMany({
       orderBy: { createdAt: 'desc' },
-      take: 50,
+      take: 100,
     });
-    let correctPredictions = 0;
-    let checkedCount = 0;
+    let verifiedWins = 0;
+    let verifiedDecisiveCount = 0;
     for (const sig of recentSignals) {
-      const laterPrice = await this.prisma.marketData.findUnique({ where: { symbol: sig.symbol } });
-      if (laterPrice) {
-        checkedCount++;
-        const priceMoved = laterPrice.bidPrice - sig.entryPrice;
-        if ((sig.direction === 'BUY' && priceMoved > 0) || (sig.direction === 'SELL' && priceMoved < 0)) {
-          correctPredictions++;
+      const r = (sig.aiReasoning as any) || {};
+      const status = r.lifecycleState || r.status || '';
+      const outcome = r.outcome || '';
+      const isFilled = Boolean(r.isOrderFilled === true || (r.filledPrice && Number(r.filledPrice) > 0));
+      const isClosed = status === 'CLOSED' || ['TP1_HIT', 'TP2_HIT', 'SL_HIT', 'BREAKEVEN'].includes(outcome);
+      if (!isFilled || !isClosed) continue;
+
+      if (typeof r.pnlR === 'number') {
+        if (r.pnlR > 0) {
+          verifiedWins++;
+          verifiedDecisiveCount++;
+        } else if (r.pnlR < 0) {
+          verifiedDecisiveCount++;
         }
+      } else if (outcome === 'TP1_HIT' || outcome === 'TP2_HIT') {
+        verifiedWins++;
+        verifiedDecisiveCount++;
+      } else if (outcome === 'SL_HIT') {
+        verifiedDecisiveCount++;
       }
     }
-    const aiAccuracy = checkedCount > 0
-      ? ((correctPredictions / checkedCount) * 100).toFixed(1)
-      : '75.0';
+    const aiAccuracy = verifiedDecisiveCount > 0
+      ? ((verifiedWins / verifiedDecisiveCount) * 100).toFixed(1)
+      : '0.0';
 
     // Average AI confidence from recent signals
-    const recentActiveSignals = await this.prisma.signal.findMany({
-      orderBy: { createdAt: 'desc' },
-      take: 20,
-    });
+    const recentActiveSignals = recentSignals.slice(0, 20);
     const avgConfidence = recentActiveSignals.length > 0
       ? (recentActiveSignals.reduce((sum, s) => sum + s.winProbability, 0) / recentActiveSignals.length).toFixed(0)
       : '0';
 
-    // Annualized Volatility calculation
+    // Annualized Volatility calculation (0.0 when insufficient real return history — no dummy 12.5%)
     const meanReturn = dailyReturns.length > 0 ? dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length : 0;
     const variance = dailyReturns.length > 0 ? dailyReturns.reduce((a, b) => a + Math.pow(b - meanReturn, 2), 0) / dailyReturns.length : 0;
-    const portfolioVolatility = dailyReturns.length > 0 ? Math.sqrt(variance) * Math.sqrt(252) * 100 : 12.5;
+    const portfolioVolatility = dailyReturns.length > 1 ? Math.sqrt(variance) * Math.sqrt(252) * 100 : 0.0;
 
     return {
       totalTrades,
@@ -435,7 +511,7 @@ export class PortfolioController {
       aiAccuracy: `${aiAccuracy}%`,
       avgConfidence: `${avgConfidence}%`,
       portfolioVolatility: portfolioVolatility.toFixed(1),
-      totalSignalsGenerated: recentSignals.length + recentActiveSignals.length,
+      totalSignalsGenerated: recentSignals.length,
     };
   }
 

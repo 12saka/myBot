@@ -81,11 +81,18 @@ export function GoldHeaderNav({ currentPrice, spread, regime, session }: GoldHea
               <Flame className="text-slate-950 fill-slate-950" size={24} />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-bold uppercase tracking-widest px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
                   Institutional Intelligence
                 </span>
                 <span className="text-xs font-mono text-slate-400">v3.2 PROD</span>
+                <Link
+                  href="/dashboard/engines/nasdaq"
+                  className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25 transition-colors flex items-center gap-1"
+                >
+                  <Zap size={11} className="text-cyan-400" />
+                  <span>Switch to NASDAQ (US100)</span>
+                </Link>
               </div>
               <h1 className="text-2xl font-black tracking-tight text-white flex items-center gap-2">
                 TradeMind <span className="text-transparent bg-clip-text bg-gradient-to-r from-amber-200 via-amber-400 to-amber-500">Gold Engine</span>

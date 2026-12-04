@@ -268,7 +268,7 @@ export function GoldAnnotatedChart({
             <span className="px-2 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 font-bold">
               R:R {tradeLevels.stopLoss && tradeLevels.takeProfit1
                 ? `1:${(Math.abs(Number(tradeLevels.takeProfit1) - Number(tradeLevels.entry)) / Math.max(0.1, Math.abs(Number(tradeLevels.entry) - Number(tradeLevels.stopLoss)))).toFixed(1)}`
-                : '1:2.0'}
+                : '—'}
             </span>
           </div>
         </div>

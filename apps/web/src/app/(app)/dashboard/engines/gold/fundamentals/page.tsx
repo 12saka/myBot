@@ -28,14 +28,17 @@ export default function GoldFundamentalsPage() {
   const [data, setData] = useState<FundamentalsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const fetchData = async (isManual = false) => {
     if (isManual) setRefreshing(true);
     try {
       const res = await apiFetch<FundamentalsResponse>('/api/v2/signals/gold/fundamentals');
       setData(res);
-    } catch (e) {
+      setError(null);
+    } catch (e: any) {
       console.error('[GoldFundamentals] error:', e);
+      setError(e?.message || 'Unable to sync live Gold macro & ForexFactory feed');
     } finally {
       setLoading(false);
       if (isManual) setRefreshing(false);
@@ -64,10 +67,10 @@ export default function GoldFundamentalsPage() {
       <GoldHeaderNav />
 
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-black text-white flex items-center gap-2">
-            <Globe2 className="text-amber-400" size={22} />
+          <h2 className="text-lg sm:text-xl font-black text-white flex items-center gap-2">
+            <Globe2 className="text-amber-400 shrink-0" size={22} />
             Macro Intermarket & News Impact Shield
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
@@ -77,12 +80,27 @@ export default function GoldFundamentalsPage() {
         <button
           onClick={() => fetchData(true)}
           disabled={refreshing}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-xs font-semibold text-slate-300 border border-white/10 transition-all cursor-pointer"
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-xs font-semibold text-slate-300 border border-white/10 transition-all cursor-pointer shrink-0"
         >
           <RefreshCw size={12} className={cn(refreshing && "animate-spin")} />
           {refreshing ? 'Syncing...' : 'Sync Macro'}
         </button>
       </div>
+
+      {error && (
+        <div className="p-3.5 rounded-2xl bg-rose-950/40 border border-rose-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={15} className="text-rose-400 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button
+            onClick={() => fetchData(true)}
+            className="px-3 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 font-bold text-rose-200 self-start sm:self-center cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Macro Drivers Grid */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
@@ -319,6 +337,79 @@ export default function GoldFundamentalsPage() {
           </div>
         )}
       </div>
+
+      {/* 4-Stage Post-News Recovery & Adaptive Market Reassessment (XAU/USD) */}
+      {(macro as any)?.postNewsRecovery && (() => {
+        const pnr = (macro as any).postNewsRecovery;
+        return (
+          <div className="p-5 sm:p-6 rounded-2xl bg-[#0B0F17] border border-white/10 shadow-xl space-y-4 font-mono">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-white font-sans">4-Stage Post-News Recovery & Adaptive Reassessment (XAU/USD)</h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">{pnr.summary}</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={cn(
+                  "px-2.5 py-1 rounded-lg text-[10px] font-bold border",
+                  pnr.stage === 'NORMAL' || pnr.stage === 'STAGE_4_CONFIRMED_SIGNAL'
+                    ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                    : pnr.stage === 'STAGE_1_NEWS_BLACKOUT'
+                      ? "bg-rose-500/15 border-rose-500/30 text-rose-300"
+                      : "bg-amber-500/15 border-amber-500/30 text-amber-300"
+                )}>
+                  {String(pnr.stage).replace(/_/g, ' ')}
+                </span>
+                {pnr.setupType && pnr.setupType !== 'NONE' && (
+                  <span className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-cyan-500/15 border border-cyan-500/30 text-cyan-300">
+                    {String(pnr.setupType).replace(/_/g, ' ')}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {typeof pnr.newsRangeDollars === 'number' && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                <div className="p-3 rounded-xl bg-black/40 border border-white/5">
+                  <div className="text-[9px] uppercase text-slate-500">Pre-News Price</div>
+                  <div className="font-bold text-white">${Number(pnr.preNewsPrice || 0).toFixed(2)}</div>
+                </div>
+                <div className="p-3 rounded-xl bg-black/40 border border-white/5">
+                  <div className="text-[9px] uppercase text-slate-500">News Reaction Range</div>
+                  <div className="font-bold text-amber-300">${Number(pnr.newsLow || 0).toFixed(2)} – ${Number(pnr.newsHigh || 0).toFixed(2)}</div>
+                </div>
+                <div className="p-3 rounded-xl bg-black/40 border border-white/5">
+                  <div className="text-[9px] uppercase text-slate-500">Range Width</div>
+                  <div className="font-bold text-white">${Number(pnr.newsRangeDollars || 0).toFixed(2)}</div>
+                </div>
+                <div className="p-3 rounded-xl bg-black/40 border border-white/5">
+                  <div className="text-[9px] uppercase text-slate-500">Anti-Chase Dist</div>
+                  <div className="font-bold text-white">{pnr.antiChaseDistanceAtr}x ATR</div>
+                </div>
+              </div>
+            )}
+
+            {Array.isArray(pnr.stabilityChecks) && pnr.stabilityChecks.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px]">
+                {pnr.stabilityChecks.map((chk: any, idx: number) => (
+                  <div
+                    key={idx}
+                    className={cn(
+                      "p-2.5 rounded-xl border",
+                      chk.passed ? "bg-emerald-950/20 border-emerald-500/20" : "bg-amber-950/20 border-amber-500/20"
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-bold">
+                      <span className="text-white">{chk.name}</span>
+                      <span className={chk.passed ? "text-emerald-400" : "text-amber-300"}>{chk.passed ? 'PASS' : 'WAIT'}</span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">{chk.detail}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }

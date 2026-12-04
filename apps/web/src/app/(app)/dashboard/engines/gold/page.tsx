@@ -37,6 +37,32 @@ export default function GoldOverviewPage() {
   const [isTradeModalOpen, setIsTradeModalOpen] = useState(false);
   const [tradeModalSignal, setTradeModalSignal] = useState<any>(null);
   const [selectedSignalId, setSelectedSignalId] = useState<string | null>(null);
+  const [userEquity, setUserEquity] = useState<number | null>(null);
+  const [userEquitySource, setUserEquitySource] = useState<'BROKER' | 'WALLET' | 'NONE'>('NONE');
+
+  const fetchUserEquity = async () => {
+    try {
+      const [brokerRes, walletRes] = await Promise.allSettled([
+        apiFetch<any>('/api/v2/brokers/accounts'),
+        apiFetch<any>('/api/v2/wallet')
+      ]);
+      const brokerEq = brokerRes.status === 'fulfilled' ? Number(brokerRes.value?.summary?.totalEquity || 0) : 0;
+      const walletBal = walletRes.status === 'fulfilled' ? Number(walletRes.value?.balance || 0) : 0;
+      if (brokerEq > 0) {
+        setUserEquity(brokerEq);
+        setUserEquitySource('BROKER');
+      } else if (walletBal > 0) {
+        setUserEquity(walletBal);
+        setUserEquitySource('WALLET');
+      } else {
+        setUserEquity(0);
+        setUserEquitySource('NONE');
+      }
+    } catch {
+      setUserEquity(null);
+      setUserEquitySource('NONE');
+    }
+  };
 
   const fetchOverview = async (isManual = false) => {
     if (isManual) setRefreshing(true);
@@ -55,6 +81,7 @@ export default function GoldOverviewPage() {
 
   useEffect(() => {
     fetchOverview();
+    fetchUserEquity();
     const interval = setInterval(() => fetchOverview(), 20000);
     return () => clearInterval(interval);
   }, []);
@@ -288,6 +315,109 @@ export default function GoldOverviewPage() {
 
       {/* Actionable Institutional Gold Multi-Signal Execution Deck (Up to 3 Concurrent Active Signals) */}
       <div className="space-y-3">
+        {/* Phase 1 Controlled Forward Validation Scorecard Banner (Trades 1 to 15) */}
+        {(data as any)?.phase1Validation && (() => {
+          const p1 = (data as any).phase1Validation;
+          const progressPct = Math.min(100, Math.round((p1.completedTrades / Math.max(1, p1.targetTrades)) * 100));
+          return (
+            <div className="p-3.5 sm:p-4 rounded-2xl bg-gradient-to-r from-[#0B0F17] via-slate-900/90 to-[#0B0F17] border border-amber-500/30 shadow-xl space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck size={16} className="text-amber-400" />
+                  <span className="text-xs font-black uppercase tracking-wider text-white">
+                    {p1.scaleUpUnlocked ? 'Phase 3 Full Production Sizing Active' : 'Phase 1 Controlled Forward Validation (Trades 1–15)'}
+                  </span>
+                  <span className={cn(
+                    "px-2 py-0.5 rounded text-[9px] font-mono font-bold border",
+                    p1.dailyCapTriggered
+                      ? "bg-rose-500/20 text-rose-300 border-rose-500/40"
+                      : "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                  )}>
+                    {p1.dailyCapTriggered ? 'DAILY LOSS CAP REACHED (PAUSED)' : `HALF-RISK ROLLOUT • MAX SLIPPAGE $${Number(p1.maxSlippageDollars || 0.60).toFixed(2)}`}
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono text-slate-300 flex items-center gap-3">
+                  <span>Milestone: <strong className="text-amber-300">{p1.completedTrades}/{p1.targetTrades} Verified Trades</strong></span>
+                  <span>•</span>
+                  <span>Win Rate: <strong className="text-emerald-400">{p1.winRatePct !== null ? `${p1.winRatePct}%` : '—'}</strong> <span className="text-slate-500">(Target ≥{p1.targetWinRatePct}%)</span></span>
+                  <span>•</span>
+                  <span>Net PnL: <strong className={cn(p1.netRealizedR >= 0 ? "text-emerald-400" : "text-rose-400")}>{p1.netRealizedR >= 0 ? '+' : ''}{Number(p1.netRealizedR).toFixed(2)}R</strong> <span className="text-slate-500">(Target ≥+{p1.targetNetR}R)</span></span>
+                </div>
+              </div>
+
+              <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-amber-500 to-emerald-400 transition-all duration-500"
+                  style={{ width: `${Math.max(4, progressPct)}%` }}
+                />
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-mono text-slate-300 pt-0.5">
+                <div className="px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/5 flex items-center justify-between">
+                  <span className="text-slate-400">Grade A Risk:</span>
+                  <span className="font-bold text-amber-300">{Number(p1.tierARiskPercent).toFixed(2)}% Equity</span>
+                </div>
+                <div className="px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/5 flex items-center justify-between">
+                  <span className="text-slate-400">Grade A+ Risk:</span>
+                  <span className="font-bold text-emerald-300">{Number(p1.tierAPlusRiskPercent).toFixed(2)}% Equity</span>
+                </div>
+                <div className="px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/5 flex items-center justify-between">
+                  <span className="text-slate-400">Daily Loss Cap:</span>
+                  <span className={cn("font-bold", p1.dailyCapTriggered ? "text-rose-400" : "text-slate-200")}>
+                    {p1.todayNetR >= 0 ? '+' : ''}{Number(p1.todayNetR).toFixed(2)}R / -2.00R (-1.0%)
+                  </span>
+                </div>
+                <div className="px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/5 flex items-center justify-between">
+                  <span className="text-slate-400">Protection Shield:</span>
+                  <span className="font-bold text-cyan-300">+1.2R BE • -0.45R Cut</span>
+                </div>
+              </div>
+
+              {/* Phase 2: 10-Second Pre-Trade Verification Checklist Strip */}
+              {(data as any)?.phase2DeskCheck && (() => {
+                const p2 = (data as any).phase2DeskCheck;
+                return (
+                  <div className="pt-2 border-t border-white/5 grid grid-cols-1 md:grid-cols-3 gap-2 text-[10px] font-mono">
+                    <div className={cn(
+                      "px-2.5 py-1.5 rounded-lg border flex items-center justify-between",
+                      p2.check1_gates?.passed
+                        ? "bg-emerald-950/20 border-emerald-500/30 text-emerald-300"
+                        : "bg-rose-950/20 border-rose-500/30 text-rose-300"
+                    )}>
+                      <span className="font-bold">1. 5-Gate Audit:</span>
+                      <span className="truncate ml-2">
+                        {p2.check1_gates?.passed ? 'ALL 5 GATES GREEN' : `HOLD (${(p2.check1_gates?.failingCodes || []).join(', ')})`}
+                      </span>
+                    </div>
+
+                    <div className={cn(
+                      "px-2.5 py-1.5 rounded-lg border flex items-center justify-between",
+                      p2.check2_session?.passed
+                        ? "bg-emerald-950/20 border-emerald-500/30 text-emerald-300"
+                        : "bg-amber-950/20 border-amber-500/30 text-amber-300"
+                    )}>
+                      <span className="font-bold">2. Session Window:</span>
+                      <span className="truncate ml-2">{p2.check2_session?.activeWindowLabel}</span>
+                    </div>
+
+                    <div className={cn(
+                      "px-2.5 py-1.5 rounded-lg border flex items-center justify-between",
+                      !p2.check3_spread?.passed
+                        ? "bg-rose-950/20 border-rose-500/30 text-rose-300"
+                        : p2.check3_spread?.spreadHaircutRequired
+                          ? "bg-amber-950/20 border-amber-500/30 text-amber-300"
+                          : "bg-emerald-950/20 border-emerald-500/30 text-emerald-300"
+                    )}>
+                      <span className="font-bold">3. Spread vs SL:</span>
+                      <span className="truncate ml-2">{p2.check3_spread?.statusLabel}</span>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          );
+        })()}
+
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <div className="h-6 w-6 rounded-lg bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400">
@@ -323,6 +453,10 @@ export default function GoldOverviewPage() {
               const sEntryZone = Array.isArray(r.entryZone) && r.entryZone.length === 2 ? r.entryZone : [sEntry, sEntry];
               const sSessionBadge = r.sessionBadge || (r.sessionOpeningPlay ? r.sessionOpeningPlay.badgeLabel : null);
               const sCatalyst = r.sessionOpeningPlay?.catalyst;
+              const sPublishedAt = sig.createdAt ? new Date(sig.createdAt) : null;
+              const sIsFilled = Boolean(r.isOrderFilled || sig.isFilled || (r.filledPrice && Number(r.filledPrice) > 0));
+              const sFilledAt = sIsFilled && (r.filledAt || sig.filledAt) ? new Date(r.filledAt || sig.filledAt) : null;
+              const sFilledPrice = sIsFilled && (r.filledPrice || sig.fillPrice) ? Number(r.filledPrice || sig.fillPrice) : null;
 
               const isCardSelected = displayedSignal?.id === sig.id;
 
@@ -378,6 +512,25 @@ export default function GoldOverviewPage() {
                         <span className="text-amber-300 font-bold">{sConfluence}/100 Confluence</span>
                         <span>•</span>
                         <span className="text-emerald-400 font-bold">{sConfidence}% Confidence</span>
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400 mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+                        {sPublishedAt && !isNaN(sPublishedAt.getTime()) && (
+                          <span className="flex items-center gap-1">
+                            <Clock size={10} className="text-amber-400" />
+                            <span>Published: <strong className="text-slate-200">{sPublishedAt.toLocaleDateString()} {sPublishedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</strong></span>
+                          </span>
+                        )}
+                        <span className="flex items-center gap-1">
+                          <CheckCircle2 size={10} className={sFilledAt ? "text-emerald-400" : "text-slate-500"} />
+                          {sFilledAt && !isNaN(sFilledAt.getTime()) ? (
+                            <span className="text-emerald-300">
+                              Entry Hit: <strong>{sFilledAt.toLocaleDateString()} {sFilledAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</strong>
+                              {sFilledPrice ? ` @ $${sFilledPrice.toFixed(2)}` : ''}
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">Entry Hit: Pending real market fill</span>
+                          )}
+                        </span>
                       </div>
                       {sCatalyst && (
                         <div className="text-[10px] font-mono text-amber-400/90 mt-1 leading-snug">
@@ -446,6 +599,50 @@ export default function GoldOverviewPage() {
                       </div>
                     </div>
                   </div>
+
+                  {/* Phase 1 & Phase 2 Execution Protocol Footer */}
+                  {(() => {
+                    const isAPlus = String(sGrade).includes('A+') || (sConfluence >= 85 && sConfidence >= 65);
+                    const recRiskPct = r.positionSizing?.riskPercent ?? (isAPlus ? 0.50 : 0.25);
+                    const maxSlip = r.slippageGuard?.maxAllowedSlippage ?? 0.60;
+                    const stopDollarsCard = Math.max(0.10, Math.abs(sEntry - sSl));
+                    const slPipsCard = Math.max(1, Math.round(stopDollarsCard * 10));
+                    const liveSpreadVal = Number(data?.spread ?? r.microstructure?.spread ?? 0);
+                    const spreadToSlPctCard = (liveSpreadVal > 0 && stopDollarsCard > 0)
+                      ? parseFloat(((liveSpreadVal / stopDollarsCard) * 100).toFixed(1))
+                      : 0;
+                    const haircutActiveCard = spreadToSlPctCard > 10.0;
+                    const lotMultCard = haircutActiveCard ? 0.80 : 1.00;
+                    const hasRealEquity = userEquity !== null && userEquity > 0;
+                    const recLotsUser = hasRealEquity
+                      ? Math.max(0.01, parseFloat((((userEquity * (recRiskPct / 100)) / slPipsCard) * lotMultCard).toFixed(2)))
+                      : null;
+                    return (
+                      <div className="px-3 py-2 rounded-xl bg-black/50 border border-amber-500/20 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={cn(
+                            "px-1.5 py-0.5 rounded font-bold border",
+                            isAPlus
+                              ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                              : "bg-amber-500/20 text-amber-300 border-amber-500/40"
+                          )}>
+                            PHASE 1 RISK: {Number(recRiskPct).toFixed(2)}% ({recLotsUser !== null
+                              ? `${recLotsUser} lots • $${userEquity!.toLocaleString(undefined, { maximumFractionDigits: 0 })} ${userEquitySource === 'BROKER' ? 'Broker' : 'Wallet'}`
+                              : 'Fund Wallet / Link Broker to Size'}{haircutActiveCard ? ' • -20% SPREAD HAIRCUT' : ''})
+                          </span>
+                          <span className="text-slate-400">
+                            Spread/SL: <strong className={cn(haircutActiveCard ? "text-amber-300" : "text-emerald-300")}>{spreadToSlPctCard}%</strong>
+                          </span>
+                          <span className="text-slate-400">
+                            Max Slip: <strong className="text-white">${Number(maxSlip).toFixed(2)}</strong>
+                          </span>
+                        </div>
+                        <div className="text-slate-400">
+                          4h Validity • <strong className="text-cyan-300">+1.2R → BE</strong> • <strong className="text-emerald-300">TP1 50%</strong> • <strong className="text-amber-300">+2R/+3R Trail</strong>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}
@@ -877,6 +1074,8 @@ export default function GoldOverviewPage() {
           tp1: tradeModalSignal?.takeProfit1 || tradeModalSignal?.takeProfit || tp1,
           tp2: tradeModalSignal?.takeProfit2 || (tradeModalSignal?.aiReasoning as any)?.takeProfit2 || tp2,
           direction: ((tradeModalSignal?.direction || activeDirection) === 'SELL' ? 'SELL' : 'BUY') as any,
+          orderType: (tradeModalSignal?.aiReasoning as any)?.orderType || orderType,
+          riskPercent: (tradeModalSignal?.aiReasoning as any)?.positionSizing?.riskPercent ?? (data?.riskPlan as any)?.riskPercent ?? 0.25,
           strategy: (tradeModalSignal?.aiReasoning as any)?.strategy || data?.entryPlan?.selectedStrategy || 'Institutional Gold Confluence',
           confidence: tradeModalSignal?.winProbability || confidenceScore
         }}

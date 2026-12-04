@@ -12,6 +12,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
 import { XAUUSD_ENGINE_CONFIG } from './engine/config/xauusd.config';
 import { SignalLifecycleEvent, SignalLifecycleState, SignalLifecycleOutcome } from '@trademind/shared';
 import { replaySignalLifecycle, computeLegacyRealizedR, LifecycleBar, LifecycleInput, LifecycleEventType } from './signal-lifecycle.engine';
+import { evaluateGoldPostNewsRecovery, GoldPostNewsRecoveryState } from './post-news-recovery.engine';
 import {
   NewsMomentumService,
   ActiveNewsMemoryItem,
@@ -360,6 +361,9 @@ export interface DynamicPositionSizing {
   volatilityAdjustment: number;
   confidenceAdjustment: number;
   riskPercent?: number;
+  riskTierLabel?: string;
+  maxSlippageDollars?: number;
+  dailyLossCapPercent?: number;
 }
 
 // -------------------------------------------------------------
@@ -504,6 +508,7 @@ export interface XauusdInstitutionalSetup {
   invalidationAndExpiry: InvalidationAndExpiry;
   positionSizing: DynamicPositionSizing;
   marketRegime: MarketRegimeType;
+  postNewsRecovery?: GoldPostNewsRecoveryState;
   volatilityMetrics: VolatilityMetrics;
   volumeProfile: VolumeProfile;
   levels: {
@@ -557,6 +562,9 @@ export class SignalsController implements OnModuleInit {
     result: 'WIN' | 'LOSS' | 'SCRATCH';
     pnlR: number;
     timestamp: number;
+    model?: string;
+    predictedWinProbPct?: number | null;
+    closeReason?: string | null;
   }[] = [];
 
   private lastStopLossHit: {
@@ -664,19 +672,38 @@ export class SignalsController implements OnModuleInit {
       });
 
       if (perfLogs.length > 0) {
+        const sigIds = perfLogs.map(p => p.signalId).filter(Boolean);
+        const linkedSignals = sigIds.length > 0
+          ? await this.prisma.signal.findMany({
+              where: { id: { in: sigIds } },
+              select: { id: true, strategyKey: true, winProbability: true, aiReasoning: true }
+            })
+          : [];
+        const sigMap = new Map(linkedSignals.map(s => [s.id, s]));
+
         // Chronological order: oldest first, newest at the end (strictly verified numeric pnlR records)
         this.recentTradesHistory = perfLogs
           .filter(p => typeof p.pnlR === 'number' && !isNaN(p.pnlR))
           .slice()
           .reverse()
-          .map(p => ({
-            id: p.signalId,
-            symbol: p.symbol,
-            direction: p.direction,
-            result: p.result === 'WIN' ? 'WIN' : p.result === 'LOSS' ? 'LOSS' : 'SCRATCH',
-            pnlR: Number(p.pnlR),
-            timestamp: p.closedAt ? new Date(p.closedAt).getTime() : new Date(p.createdAt).getTime()
-          }));
+          .map(p => {
+            const linked = sigMap.get(p.signalId);
+            const r = (linked?.aiReasoning as any) || {};
+            const rawPredProb = typeof linked?.winProbability === 'number' && linked.winProbability > 0
+              ? linked.winProbability
+              : (r.tradePath?.probTp1BeforeSl ? Math.round(Number(r.tradePath.probTp1BeforeSl) * 100) : null);
+            return {
+              id: p.signalId,
+              symbol: p.symbol,
+              direction: p.direction,
+              result: p.result === 'WIN' ? 'WIN' : p.result === 'LOSS' ? 'LOSS' : 'SCRATCH',
+              pnlR: Number(p.pnlR),
+              timestamp: p.closedAt ? new Date(p.closedAt).getTime() : new Date(p.createdAt).getTime(),
+              model: r.strategy || linked?.strategyKey || r.entryMethod || 'SMC_INSTITUTIONAL',
+              predictedWinProbPct: rawPredProb,
+              closeReason: p.exitReason || r.closeReason || r.outcome || null
+            };
+          });
       } else {
         // 2. Fallback to completed signals in Signal table (computed mathematically via computeLegacyRealizedR)
         const closedSignals = await this.prisma.signal.findMany({
@@ -722,13 +749,19 @@ export class SignalsController implements OnModuleInit {
             const isLoss = computedPnlR < 0;
             const isWin = computedPnlR > 0;
             const ts = r.closedAt ? new Date(r.closedAt).getTime() : new Date(s.createdAt).getTime();
+            const rawPredProb = typeof s.winProbability === 'number' && s.winProbability > 0
+              ? s.winProbability
+              : (r.tradePath?.probTp1BeforeSl ? Math.round(Number(r.tradePath.probTp1BeforeSl) * 100) : null);
             return {
               id: s.id,
               symbol: s.symbol,
               direction: s.direction,
               result: (isWin ? 'WIN' : isLoss ? 'LOSS' : 'SCRATCH') as 'WIN' | 'LOSS' | 'SCRATCH',
               pnlR: computedPnlR,
-              timestamp: ts
+              timestamp: ts,
+              model: r.strategy || s.strategyKey || r.entryMethod || 'SMC_INSTITUTIONAL',
+              predictedWinProbPct: rawPredProb,
+              closeReason: r.closeReason || r.outcome || null
             };
           })
           .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -3771,9 +3804,6 @@ export class SignalsController implements OnModuleInit {
       bullEvidence += 4;
     } else if (trendWeekly === 'BEARISH' && trendDaily === 'BEARISH') {
       bearEvidence += 4;
-    } else {
-      bullEvidence += 3;
-      bearEvidence += 3;
     }
 
     // Clamp scores
@@ -3781,7 +3811,7 @@ export class SignalsController implements OnModuleInit {
     bearEvidence = Math.max(0, Math.min(100, bearEvidence));
 
     // Symmetrical Direction Stability Filter (Quality over Frequency)
-    // Requires minimum score of 54, an evidence margin of at least 10 points, AND an active trigger
+    // Requires minimum score of 56, an evidence margin of at least 10 points, AND an active trigger
     let bias: 'BUY' | 'SELL' | 'NO_TRADE' = 'NO_TRADE';
     let counterTrendBlockedReason: string | null = null;
 
@@ -3800,9 +3830,9 @@ export class SignalsController implements OnModuleInit {
     const htfConflicted = (htfTrend === 'BULLISH' && trend4h === 'BEARISH') || (htfTrend === 'BEARISH' && trend4h === 'BULLISH');
 
     // Independent, Symmetric Institutional Evaluation for BUY and SELL
-    // Guarantees BUY and SELL evaluate independently and never block one another
-    const isBullViable = bullEvidence >= 48 && hasBullishTrigger;
-    const isBearViable = bearEvidence >= 48 && hasBearishTrigger;
+    // Guarantees BUY and SELL evaluate independently and never fire low-conviction guesses
+    const isBullViable = bullEvidence >= 56 && hasBullishTrigger;
+    const isBearViable = bearEvidence >= 56 && hasBearishTrigger;
 
     // Phase 2: Killzones & Session Timing Check
     const nowUtc = new Date();
@@ -3913,12 +3943,13 @@ export class SignalsController implements OnModuleInit {
     } else if (bearQualified && !bullQualified) {
       bias = 'SELL';
     } else if (bullQualified && bearQualified) {
-      if (bullEvidence > bearEvidence + 4) {
+      if (bullEvidence >= bearEvidence + 10) {
         bias = 'BUY';
-      } else if (bearEvidence > bullEvidence + 4) {
+      } else if (bearEvidence >= bullEvidence + 10) {
         bias = 'SELL';
       } else {
-        bias = trend4h === 'BULLISH' || htfTrend === 'BULLISH' ? 'BUY' : 'SELL';
+        bias = 'NO_TRADE';
+        counterTrendBlockedReason = `Conflicting Directional Evidence (Bull ${bullEvidence} vs Bear ${bearEvidence}, margin < 10 pts). Refusing to guess.`;
       }
     } else {
       bias = 'NO_TRADE';
@@ -4266,9 +4297,9 @@ export class SignalsController implements OnModuleInit {
           refinedBy1m = true;
           refinementReason = ltf.confirmationReason;
           selectedModel = 'LTF_SNIPER_FVG';
-          // Only fire MARKET_BUY if live Ask price is within $0.80 of sniperEntryPrice (prevents chasing after rapid spike)
+          // Only fire MARKET_BUY if live Ask price is within Phase 1 $0.60 max slippage of sniperEntryPrice (prevents chasing after rapid spike)
           const liveBuyFill = microstructure.isLiquid && microstructure.ask > 0 ? microstructure.ask : currentPrice;
-          orderType = (liveBuyFill <= entryPrice + 0.80 && Math.abs(currentPrice - entryPrice) <= 1.00) ? 'MARKET_BUY' : 'BUY_LIMIT';
+          orderType = (liveBuyFill <= entryPrice + 0.60 && Math.abs(currentPrice - entryPrice) <= 0.80) ? 'MARKET_BUY' : 'BUY_LIMIT';
         } else {
           // Professional Rule: Inside zone but waiting for LTF confirmation (no blind market chases)
           orderType = 'WAIT';
@@ -4300,9 +4331,9 @@ export class SignalsController implements OnModuleInit {
           refinedBy1m = true;
           refinementReason = ltf.confirmationReason;
           selectedModel = 'LTF_SNIPER_FVG';
-          // Only fire MARKET_SELL if live Bid price is within $0.80 of sniperEntryPrice (prevents selling at bottom of drop)
+          // Only fire MARKET_SELL if live Bid price is within Phase 1 $0.60 max slippage of sniperEntryPrice (prevents selling at bottom of drop)
           const liveSellFill = microstructure.isLiquid && microstructure.bid > 0 ? microstructure.bid : currentPrice;
-          orderType = (liveSellFill >= entryPrice - 0.80 && Math.abs(currentPrice - entryPrice) <= 1.00) ? 'MARKET_SELL' : 'SELL_LIMIT';
+          orderType = (liveSellFill >= entryPrice - 0.60 && Math.abs(currentPrice - entryPrice) <= 0.80) ? 'MARKET_SELL' : 'SELL_LIMIT';
         } else {
           // Professional Rule: Inside zone but waiting for LTF confirmation
           orderType = 'WAIT';
@@ -4335,8 +4366,8 @@ export class SignalsController implements OnModuleInit {
     const adaptiveBuffer = structuralDirection === 'SELL'
       ? parseFloat((baseBuffer + spreadCushion).toFixed(2))
       : baseBuffer;
-    const minStopDist = parseFloat(Math.min(4.20, Math.max(2.50, 0.50 * volMetrics.atr15m)).toFixed(2));
-    const maxStructuralRisk = parseFloat(Math.min(6.50, Math.max(4.50, 0.95 * volMetrics.atr15m)).toFixed(2));
+    const minStopDist = parseFloat(Math.min(6.50, Math.max(3.50, 0.65 * volMetrics.atr15m)).toFixed(2));
+    const maxStructuralRisk = parseFloat(Math.min(11.00, Math.max(6.50, 1.35 * volMetrics.atr15m)).toFixed(2));
     let exactStopLoss = 0;
     let structuralInvalidationLevel = 0;
     let hasRealStructuralStopAnchor = false;
@@ -4351,11 +4382,11 @@ export class SignalsController implements OnModuleInit {
       const sniperRisk = structuralDirection === 'BUY'
         ? parseFloat((entryPrice - exactStopLoss).toFixed(2))
         : parseFloat((exactStopLoss - entryPrice).toFixed(2));
-      // Enforce minimum 25-pip stop buffer; if true structural stop > 55 pips, do not clamp inside zone — let Gate 4 reject
-      if (sniperRisk < 2.50) {
+      // Enforce realistic minimum 35-pip ($3.50) stop buffer on modern Gold so normal 5M wicks don't stop out valid entries
+      if (sniperRisk < 3.50) {
         exactStopLoss = structuralDirection === 'BUY'
-          ? parseFloat((entryPrice - 2.50).toFixed(2))
-          : parseFloat((entryPrice + 2.50).toFixed(2));
+          ? parseFloat((entryPrice - 3.50).toFixed(2))
+          : parseFloat((entryPrice + 3.50).toFixed(2));
       }
       structuralInvalidationLevel = exactStopLoss;
     } else if (structuralDirection === 'BUY') {
@@ -4651,8 +4682,9 @@ export class SignalsController implements OnModuleInit {
     const r2 = (risk > 0 && tp2Price > 0) ? parseFloat((Math.abs(tp2Price - entryPrice) / risk).toFixed(2)) : 0;
     const r3 = (risk > 0 && tp3Price > 0) ? parseFloat((Math.abs(tp3Price - entryPrice) / risk).toFixed(2)) : 0;
 
-    // Phase 3 Honest Confidence Calibration: Decoupled from arbitrary score multipliers
-    // Calibrated directly by specific setup architecture, execution method, and structural R:R distance
+    // Phase 3 Honest Confidence Calibration & Live Post-Cutover Auto-Recalibration:
+    // Calibrated directly by specific setup architecture, execution method, structural R:R distance,
+    // and live Phase 3 calibration delta when post-cutover model calibration error exceeds ±8%
     let modelBaseWinRate = 0.58;
     if (selectedModel === 'LTF_SNIPER_FVG') {
       modelBaseWinRate = ltf.isConfirmed ? 0.68 : 0.62;
@@ -4662,6 +4694,11 @@ export class SignalsController implements OnModuleInit {
       modelBaseWinRate = 0.58;
     } else {
       modelBaseWinRate = 0.54;
+    }
+    const phase3Audit = this.computePhase3ScaleUpAudit();
+    const modelAuditEntry = phase3Audit.modelBreakdown.find(m => m.model === selectedModel);
+    if (modelAuditEntry && modelAuditEntry.recalibrationDelta !== 0) {
+      modelBaseWinRate = parseFloat(Math.min(0.70, Math.max(0.50, modelBaseWinRate + modelAuditEntry.recalibrationDelta)).toFixed(2));
     }
     const dirTrend = structuralDirection === 'BUY' ? 'BULLISH' : 'BEARISH';
     const htfBonus = (trend4h === dirTrend && htfTrend === dirTrend) ? 0.03 : 0.0;
@@ -4891,6 +4928,38 @@ export class SignalsController implements OnModuleInit {
     let killSwitchTier: KillSwitchTier = 'NONE';
     let killSwitchReason: string | undefined;
 
+    // 0. 4-Stage Post-News Recovery & Adaptive Market Reassessment Gate
+    const postNewsRecovery = evaluateGoldPostNewsRecovery({
+      newsGate: {
+        blackoutActive: Boolean(newsGate.isBlackout),
+        eventTitle: newsGate.eventTitle,
+        eventTimeUtc: newsGate.eventTimeUtc,
+        minutesToEvent: newsGate.minutesToEvent,
+        impactTier: newsGate.impactTier
+      },
+      candles15m: completed15m,
+      candles5m: candles5m || [],
+      currentPrice,
+      spread: microstructure.spread,
+      atr15m: volMetrics.atr15m
+    });
+    if (!postNewsRecovery.tradingPermitted && postNewsRecovery.stage !== 'STAGE_1_NEWS_BLACKOUT') {
+      gate5Passed = false;
+      gate5Score = 40;
+      gate5Code = postNewsRecovery.stage;
+      gate5Reason = postNewsRecovery.summary;
+    } else if (
+      postNewsRecovery.stage === 'STAGE_4_CONFIRMED_SIGNAL' &&
+      (bias === 'BUY' || bias === 'SELL') &&
+      postNewsRecovery.allowedDirections.length > 0 &&
+      !postNewsRecovery.allowedDirections.includes(bias)
+    ) {
+      gate5Passed = false;
+      gate5Score = 42;
+      gate5Code = 'POST_NEWS_DIRECTION_CONFLICT';
+      gate5Reason = `Post-News Reassessment (${postNewsRecovery.setupType.replace(/_/g, ' ')}) permits ${postNewsRecovery.allowedDirections.join('/')} only; opposing ${bias} held.`;
+    }
+
     // 1. Post-SL Structural Re-Anchoring Cooldown:
     // Prevent immediate same-direction re-entry right after a Stop Loss hit unless price has structurally reclaimed the broken level
     if (this.lastStopLossHit && (Date.now() - this.lastStopLossHit.timestamp) < 15 * 60 * 1000) {
@@ -4944,6 +5013,21 @@ export class SignalsController implements OnModuleInit {
         killSwitchTier = 'MODEL_KILL';
         killSwitchReason = gate5Reason;
       }
+    }
+
+    // 4. Phase 1 Daily Loss Cap Circuit Breaker (-1.0% Daily Drawdown / -2.0R / Max 2 Full Losses per UTC Day):
+    const utcDayStartMs = new Date().setUTCHours(0, 0, 0, 0);
+    const todayTrades = this.recentTradesHistory.filter(t => t.timestamp >= utcDayStartMs);
+    const todayNetR = parseFloat(todayTrades.reduce((acc, t) => acc + (Number(t.pnlR) || 0), 0).toFixed(2));
+    const todayFullLosses = todayTrades.filter(t => t.result === 'LOSS' && (Number(t.pnlR) || 0) <= -0.80).length;
+    if (todayNetR <= -2.0 || todayFullLosses >= 2) {
+      gate5Passed = false;
+      gate5Score = 20;
+      gate5Code = 'DAILY_LOSS_CAP_REACHED';
+      gate5Reason = `Phase 1 Daily Loss Cap engaged (-1.0% equity / -2.0R daily cap): today's realized PnL is ${todayNetR >= 0 ? '+' : ''}${todayNetR.toFixed(2)}R (${todayFullLosses}/2 full losses). Trading paused until 00:00 UTC.`;
+      killSwitchActive = true;
+      killSwitchTier = 'RISK_KILL';
+      killSwitchReason = gate5Reason;
     }
 
     if (!gate1Passed) {
@@ -5127,10 +5211,24 @@ export class SignalsController implements OnModuleInit {
       orderType = 'WAIT';
     }
 
-    // Position Sizing (Small-Account Friendly Default: $10 base risk budget / 0.01 - 0.03 lots)
-    const baseRiskUsd = 10;
-    const confidenceMultiplier = grade === 'A+' ? 1.0 : grade === 'A' ? 0.85 : 0.65;
-    const finalRiskUsd = Math.max(3.5, baseRiskUsd * volMetrics.riskMultiplier * confidenceMultiplier);
+    // Phase 1 Controlled Forward-Validation & Phase 3 Scale-Up Position Sizing
+    // Phase 1 (Trades 1-15): 0.25% Grade A / 0.50% Grade A+
+    // Phase 3 (Unlocked after 15 trades with >= 55% win rate, >= +4.0R net PnL, and <= ±8% calibration error): 0.50% Grade A / 1.00% Grade A+
+    const isGradeAPlus = grade === 'A+' || (compositeScore >= 85 && pTp1 >= 0.65 && (selectedModel === 'LTF_SNIPER_FVG' || icz.zoneRank === 'TIER_1_PRIME'));
+    const scaleUpActive = Boolean(phase3Audit.scaleUpUnlocked);
+    const tierRiskPercent = scaleUpActive
+      ? (isGradeAPlus ? 1.00 : 0.50)
+      : (isGradeAPlus ? 0.50 : 0.25);
+    const riskTierLabel = scaleUpActive
+      ? (isGradeAPlus ? 'PHASE 3 • FULL SCALE A+ (1.00% RISK)' : 'PHASE 3 • FULL SCALE A (0.50% RISK)')
+      : (isGradeAPlus ? 'PHASE 1 • TIER A+ (0.50% RISK)' : 'PHASE 1 • TIER A (0.25% RISK)');
+    const referenceEquityUsd = 10000;
+    const confidenceMultiplier = isGradeAPlus ? 1.0 : grade === 'A' ? 0.85 : 0.65;
+    // Phase 2 Broker Spread vs. Stop Distance Check: if spread > 10% of SL distance, apply automatic 20% lot size haircut (0.80x)
+    const spreadToStopRatioPct = (risk > 0 && microstructure.spread > 0) ? parseFloat(((microstructure.spread / risk) * 100).toFixed(1)) : 0;
+    const spreadHaircutApplied = spreadToStopRatioPct > 10.0;
+    const spreadLotMultiplier = spreadHaircutApplied ? 0.80 : 1.00;
+    const finalRiskUsd = parseFloat(((referenceEquityUsd * (tierRiskPercent / 100)) * volMetrics.riskMultiplier * spreadLotMultiplier).toFixed(2));
     const recommendedUnitsOz = risk > 0 ? parseFloat(Math.max(1.0, finalRiskUsd / risk).toFixed(1)) : 0;
     const recommendedLots = risk > 0 ? parseFloat(Math.max(0.01, recommendedUnitsOz / 100).toFixed(2)) : 0;
 
@@ -5177,7 +5275,10 @@ export class SignalsController implements OnModuleInit {
       recommendedUnitsOz,
       volatilityAdjustment: volMetrics.riskMultiplier,
       confidenceAdjustment: confidenceMultiplier,
-      riskPercent: 1.0
+      riskPercent: tierRiskPercent,
+      riskTierLabel,
+      maxSlippageDollars: 0.60,
+      dailyLossCapPercent: 1.0
     };
 
     const auditTrail: ImmutableTradeAudit = {
@@ -5360,6 +5461,7 @@ export class SignalsController implements OnModuleInit {
       invalidationAndExpiry,
       positionSizing,
       marketRegime,
+      postNewsRecovery,
       volatilityMetrics: volMetrics,
       volumeProfile,
       levels: {
@@ -5927,15 +6029,15 @@ Respond strictly with valid JSON:
         slippageGuardTriggered = true;
         slippageReason = `Tick quote diverges from candle spot ($${spotDivergence.toFixed(2)} > $1.00 max). Degraded to LIMIT order at planned entry ($${plannedEntry.toFixed(2)}).`;
       } else {
-        // 2. Slippage vs Planned Entry Check (Max allowed adverse slippage: $0.80 / 8 pips on XAUUSD)
+        // 2. Slippage vs Planned Entry Check (Phase 1 Strict Max Slippage Rule: $0.60 / 6 pips on XAUUSD)
         const candidateFill = setup.direction === 'BUY' ? currentAsk : currentBid;
         const adverseSlippage = setup.direction === 'BUY'
           ? (candidateFill - plannedEntry)
           : (plannedEntry - candidateFill);
 
-        if (adverseSlippage > 0.80) {
+        if (adverseSlippage > 0.60) {
           slippageGuardTriggered = true;
-          slippageReason = `Adverse market fill divergence ($${adverseSlippage.toFixed(2)} > $0.80 max). Degraded to LIMIT order at planned entry ($${plannedEntry.toFixed(2)}) to prevent chasing.`;
+          slippageReason = `Adverse market fill divergence ($${adverseSlippage.toFixed(2)} > $0.60 max). Degraded to LIMIT order at planned entry ($${plannedEntry.toFixed(2)}) to prevent chasing.`;
         } else {
           realMarketFill = parseFloat(candidateFill.toFixed(2));
         }
@@ -5947,6 +6049,19 @@ Respond strictly with valid JSON:
         isImmediateMarket = false;
         initialLifecycleState = 'WAITING_FOR_ENTRY';
         realMarketFill = null;
+      }
+    }
+
+    // 6-pre. Strict Limit Order Side Validation (Prevents Phantom Instant Fills)
+    // A BUY_LIMIT must sit strictly below live Ask; a SELL_LIMIT must sit strictly above live Bid.
+    if (!isImmediateMarket && (effectiveOrderType === 'BUY_LIMIT' || effectiveOrderType === 'SELL_LIMIT')) {
+      const invalidBuyLimit = effectiveOrderType === 'BUY_LIMIT' && currentAsk <= plannedEntry + 0.15;
+      const invalidSellLimit = effectiveOrderType === 'SELL_LIMIT' && currentBid >= plannedEntry - 0.15;
+      if (invalidBuyLimit || invalidSellLimit) {
+        this.logger.warn(
+          `[PUBLISHER_LIMIT_GUARD] Rejected mispriced ${effectiveOrderType} at $${plannedEntry.toFixed(2)} (Live Bid $${currentBid.toFixed(2)} / Ask $${currentAsk.toFixed(2)} already past limit).`
+        );
+        return activeSignals[0] || null;
       }
     }
 
@@ -5986,12 +6101,14 @@ Respond strictly with valid JSON:
     );
     const bestOb = matchingObs[matchingObs.length - 1] || null;
 
+    const persistedEntryPrice = (isImmediateMarket && realMarketFill !== null) ? realMarketFill : setup.entryPrice;
+
     const createdSignal = await this.prisma.signal.create({
       data: {
         symbol: 'GOLD',
         direction: setup.direction,
         strategyKey: setup.sessionOpeningPlay?.tag || setup.model,
-        entryPrice: setup.entryPrice,
+        entryPrice: persistedEntryPrice,
         stopLoss: setup.stopLoss,
         takeProfit1: setup.takeProfit1,
         takeProfit2: setup.takeProfit2,
@@ -6028,7 +6145,7 @@ Respond strictly with valid JSON:
             deduplicationApplied: true
           },
           slippageGuard: {
-            maxAllowedSlippage: 0.80,
+            maxAllowedSlippage: 0.60,
             triggered: slippageGuardTriggered,
             reason: slippageReason || 'CLEAR_FILL_WITHIN_TOLERANCE',
             fillSlippage: realMarketFill !== null ? parseFloat((setup.direction === 'BUY' ? realMarketFill - plannedEntry : plannedEntry - realMarketFill).toFixed(2)) : 0
@@ -6521,21 +6638,27 @@ Respond strictly with valid JSON:
         mitigationPct: fvg.mitigationPct ?? 0
       }));
 
-      const trend4hNorm = setup.hierarchy?.level3_technicalStructure?.htfTrend4h === 'BULLISH'
-        ? 'BULLISH'
-        : setup.hierarchy?.level3_technicalStructure?.htfTrend4h === 'BEARISH'
-          ? 'BEARISH'
-          : 'NEUTRAL';
-      const trend1hNorm = setup.hierarchy?.level3_technicalStructure?.primaryStructure1h === 'BULLISH'
-        ? 'BULLISH'
-        : setup.hierarchy?.level3_technicalStructure?.primaryStructure1h === 'BEARISH'
-          ? 'BEARISH'
-          : 'NEUTRAL';
-      const trend15mNorm = gate3Tel.trend15m === 'BULLISH'
-        ? 'BULLISH'
-        : gate3Tel.trend15m === 'BEARISH'
-          ? 'BEARISH'
-          : 'NEUTRAL';
+      const trend4hNorm = (setup.memory?.structural?.tf4h?.candleCount ?? 0) === 0
+        ? 'UNAVAILABLE'
+        : setup.hierarchy?.level3_technicalStructure?.htfTrend4h === 'BULLISH'
+          ? 'BULLISH'
+          : setup.hierarchy?.level3_technicalStructure?.htfTrend4h === 'BEARISH'
+            ? 'BEARISH'
+            : 'NEUTRAL';
+      const trend1hNorm = (setup.memory?.structural?.tf1h?.candleCount ?? 0) === 0
+        ? 'UNAVAILABLE'
+        : setup.hierarchy?.level3_technicalStructure?.primaryStructure1h === 'BULLISH'
+          ? 'BULLISH'
+          : setup.hierarchy?.level3_technicalStructure?.primaryStructure1h === 'BEARISH'
+            ? 'BEARISH'
+            : 'NEUTRAL';
+      const trend15mNorm = (setup.memory?.tactical?.tf15m?.candleCount ?? 0) === 0
+        ? 'UNAVAILABLE'
+        : gate3Tel.trend15m === 'BULLISH'
+          ? 'BULLISH'
+          : gate3Tel.trend15m === 'BEARISH'
+            ? 'BEARISH'
+            : 'NEUTRAL';
 
       return {
         timestamp: new Date().toISOString(),
@@ -6601,7 +6724,8 @@ Respond strictly with valid JSON:
           lastNewsSyncTime: this.lastCalendarFetchTime ? new Date(this.lastCalendarFetchTime).toISOString() : undefined,
           calendarEventsLoaded: this.cachedCalendarEvents.length,
           nextHighImpactEvent,
-          newsPersistence: setup.newsGate.newsPersistence
+          newsPersistence: setup.newsGate.newsPersistence,
+          postNewsRecovery: (setup as any).postNewsRecovery || null
         },
         multiTf: {
           trend4h: trend4hNorm,
@@ -6656,6 +6780,10 @@ Respond strictly with valid JSON:
           recommendedLots: setup.positionSizing.recommendedLots,
           recommendedUnitsOz: Number((setup.positionSizing.recommendedLots * 100).toFixed(1)),
           riskBudgetUsd: setup.positionSizing.riskBudgetUsd,
+          riskPercent: (activeSignal?.aiReasoning as any)?.positionSizing?.riskPercent ?? setup.positionSizing.riskPercent ?? 0.25,
+          riskTierLabel: (activeSignal?.aiReasoning as any)?.positionSizing?.riskTierLabel ?? setup.positionSizing.riskTierLabel ?? 'PHASE 1 • TIER A (0.25% RISK)',
+          maxSlippageDollars: 0.60,
+          dailyLossCapPercent: 1.0,
           trailingStopBeActive: (activeSignal?.aiReasoning as any)?.trailingStopBe || false,
           spread: setup.microstructure.spread,
           maxSpreadAllowed: 0.60,
@@ -6667,12 +6795,295 @@ Respond strictly with valid JSON:
                 ? 'APPROVED'
                 : 'WAITING_TRIGGER'
         },
+        phase1Validation: this.computePhase1ForwardValidationStats(),
+        phase2DeskCheck: this.computePhase2PreTradeChecklist(setup, activeSignal),
+        phase3ScaleUp: this.computePhase3ScaleUpAudit(),
         finalValidationChecklist: setup.finalValidationChecklist
       };
     } catch (e: any) {
       this.logger.error(`[getGoldOverview] Failed to assemble overview: ${e.message}`);
       throw e;
     }
+  }
+
+  public computePhase3ScaleUpAudit() {
+    const cutoverMs = Date.parse('2026-11-26T18:00:00.000Z');
+    const postCutoverTrades = this.recentTradesHistory.filter(t => t.timestamp >= cutoverMs);
+    const completedCount = postCutoverTrades.length;
+    const targetMilestone = 15;
+
+    const wins = postCutoverTrades.filter(t => t.result === 'WIN');
+    const losses = postCutoverTrades.filter(t => t.result === 'LOSS');
+    const scratches = postCutoverTrades.filter(t => t.result === 'SCRATCH');
+    const netRealizedR = parseFloat(postCutoverTrades.reduce((acc, t) => acc + (Number(t.pnlR) || 0), 0).toFixed(2));
+    const actualWinRatePct = (wins.length + losses.length) > 0
+      ? parseFloat(((wins.length / (wins.length + losses.length)) * 100).toFixed(1))
+      : null;
+
+    // Predicted P(TP1) vs. Actual TP1 Hit % Calibration Error (Target: within ±8%)
+    const tradesWithPred = postCutoverTrades.filter(t => typeof t.predictedWinProbPct === 'number' && t.predictedWinProbPct > 0);
+    const avgPredictedWinProbPct = tradesWithPred.length > 0
+      ? parseFloat((tradesWithPred.reduce((acc, t) => acc + Number(t.predictedWinProbPct), 0) / tradesWithPred.length).toFixed(1))
+      : null;
+    const calibrationErrorPct = (actualWinRatePct !== null && avgPredictedWinProbPct !== null)
+      ? parseFloat((actualWinRatePct - avgPredictedWinProbPct).toFixed(1))
+      : null;
+    const absCalibrationErrorPct = calibrationErrorPct !== null ? parseFloat(Math.abs(calibrationErrorPct).toFixed(1)) : null;
+
+    // Loss attribution: Full -1.0R Stop-Outs vs. Early -0.45R Structural Invalidation Cuts
+    const fullStopLosses = losses.filter(t => t.closeReason === 'STOP_LOSS_REACHED' || Number(t.pnlR) <= -0.80).length;
+    const earlyInvalidationCuts = losses.filter(t => t.closeReason === 'EARLY_STRUCTURAL_INVALIDATION_CUT' || (Number(t.pnlR) > -0.80 && Number(t.pnlR) < 0)).length;
+
+    // Per-Model Expectancy & Calibration Breakdown
+    const coreModels = [
+      { key: 'LTF_SNIPER_FVG', defaultProbPct: 68 },
+      { key: 'SWEEP_CHOCH_REVERSAL', defaultProbPct: 63 },
+      { key: 'BOS_PULLBACK_CONTINUATION', defaultProbPct: 58 }
+    ];
+    const modelBreakdown = coreModels.map(cm => {
+      const mTrades = postCutoverTrades.filter(t => (t.model || '').toUpperCase().includes(cm.key));
+      const mWins = mTrades.filter(t => t.result === 'WIN').length;
+      const mLosses = mTrades.filter(t => t.result === 'LOSS').length;
+      const mScratches = mTrades.filter(t => t.result === 'SCRATCH').length;
+      const mNetR = parseFloat(mTrades.reduce((acc, t) => acc + (Number(t.pnlR) || 0), 0).toFixed(2));
+      const mWinRatePct = (mWins + mLosses) > 0 ? parseFloat(((mWins / (mWins + mLosses)) * 100).toFixed(1)) : null;
+      const mPreds = mTrades.filter(t => typeof t.predictedWinProbPct === 'number' && t.predictedWinProbPct > 0);
+      const mAvgPredPct = mPreds.length > 0
+        ? parseFloat((mPreds.reduce((acc, t) => acc + Number(t.predictedWinProbPct), 0) / mPreds.length).toFixed(1))
+        : cm.defaultProbPct;
+      const mCalibErrPct = mWinRatePct !== null ? parseFloat((mWinRatePct - mAvgPredPct).toFixed(1)) : null;
+
+      // Auto-recalibrate modelBaseWinRate when >= 5 trades exist and calibration error exceeds ±8%
+      let recalibrationDelta = 0;
+      let statusAction = 'AWAITING_SAMPLE';
+      if (mTrades.length >= 5 && mCalibErrPct !== null) {
+        if (Math.abs(mCalibErrPct) > 8.0) {
+          recalibrationDelta = parseFloat(Math.max(-0.08, Math.min(0.06, (mCalibErrPct / 100) * 0.5)).toFixed(2));
+          statusAction = recalibrationDelta < 0 ? 'AUTO_TIGHTENED_GATE' : 'AUTO_BOOSTED_WEIGHT';
+        } else {
+          statusAction = 'CALIBRATION_LOCKED';
+        }
+      } else if (mTrades.length > 0) {
+        statusAction = 'COLLECTING_SAMPLE';
+      }
+
+      return {
+        model: cm.key,
+        trades: mTrades.length,
+        wins: mWins,
+        losses: mLosses,
+        breakevens: mScratches,
+        actualWinRatePct: mWinRatePct,
+        predictedWinProbPct: mAvgPredPct,
+        calibrationErrorPct: mCalibErrPct,
+        netRealizedR: mNetR,
+        recalibrationDelta,
+        statusAction
+      };
+    });
+
+    const gate1WinRatePassed = (actualWinRatePct ?? 0) >= 55.0;
+    const gate2NetRPassed = netRealizedR >= 4.0;
+    const gate3CalibrationPassed = absCalibrationErrorPct !== null && absCalibrationErrorPct <= 8.0;
+    const sampleSizeReached = completedCount >= targetMilestone;
+    const scaleUpUnlocked = sampleSizeReached && gate1WinRatePassed && gate2NetRPassed && gate3CalibrationPassed;
+
+    let recommendedAction = `Forward validation in progress (${completedCount}/${targetMilestone} trades). Maintain Phase 1 sizing (0.25% Grade A / 0.50% Grade A+).`;
+    if (sampleSizeReached) {
+      if (scaleUpUnlocked) {
+        recommendedAction = 'All 3 Phase 3 Scale-Up Gates PASSED. Full production sizing unlocked (0.50% Grade A / 1.00% Grade A+).';
+      } else if (!gate1WinRatePassed) {
+        const weakest = modelBreakdown.slice().sort((a, b) => (a.netRealizedR - b.netRealizedR))[0];
+        recommendedAction = `TP1 Hit Rate (${actualWinRatePct ?? 0}% < 55%). Hold Phase 1 sizing & inspect weakest model (${weakest?.model || 'N/A'}).`;
+      } else if (!gate2NetRPassed) {
+        recommendedAction = `Net Realized PnL (${netRealizedR >= 0 ? '+' : ''}${netRealizedR}R < +4.0R). Full SL hits: ${fullStopLosses}, Early -0.45R cuts: ${earlyInvalidationCuts}. Hold Phase 1 sizing.`;
+      } else if (!gate3CalibrationPassed) {
+        recommendedAction = `Calibration Error (${calibrationErrorPct && calibrationErrorPct > 0 ? '+' : ''}${calibrationErrorPct}% exceeds ±8%). Auto-recalibrated modelBaseWinRate weights.`;
+      }
+    }
+
+    return {
+      sampleSizeReached,
+      completedTrades: completedCount,
+      targetTrades: targetMilestone,
+      scaleUpUnlocked,
+      gate1_winRate: {
+        passed: sampleSizeReached && gate1WinRatePassed,
+        actualWinRatePct,
+        targetWinRatePct: 55.0,
+        actionIfMet: 'Scale Grade A to 0.50% and Grade A+ to 1.00%',
+        actionIfMissed: 'Tighten underperforming entry model gate'
+      },
+      gate2_netPnl: {
+        passed: sampleSizeReached && gate2NetRPassed,
+        netRealizedR,
+        targetNetR: 4.0,
+        fullStopLosses,
+        earlyInvalidationCuts,
+        actionIfMet: 'Enable full production sizing',
+        actionIfMissed: `Audit full -1.0R stops (${fullStopLosses}) vs early -0.45R cuts (${earlyInvalidationCuts})`
+      },
+      gate3_calibration: {
+        passed: sampleSizeReached && gate3CalibrationPassed,
+        avgPredictedWinProbPct,
+        actualWinRatePct,
+        calibrationErrorPct,
+        absCalibrationErrorPct,
+        maxAllowedErrorPct: 8.0,
+        actionIfMet: 'Keep probability weights locked',
+        actionIfMissed: 'Auto-recalibrate modelBaseWinRate from live ledger'
+      },
+      modelBreakdown,
+      recommendedAction
+    };
+  }
+
+  public computePhase2PreTradeChecklist(setup: any, activeSignal?: any, nowDate: Date = new Date()) {
+    // 1. Check 1: All 5 Gates Green (Zero feed/calendar/macro offline codes)
+    const fg = setup?.fiveGates;
+    const g1Pass = Boolean(fg?.gate1_data?.passed);
+    const g2Pass = Boolean(fg?.gate2_market?.passed);
+    const g3Pass = Boolean(fg?.gate3_setup?.passed);
+    const g4Pass = Boolean(fg?.gate4_trade?.passed);
+    const g5Pass = Boolean(fg?.gate5_execution?.passed);
+    const all5GatesGreen = g1Pass && g2Pass && g3Pass && g4Pass && g5Pass;
+    const failingCodes = [
+      !g1Pass ? fg?.gate1_data?.code : null,
+      !g2Pass ? fg?.gate2_market?.code : null,
+      !g3Pass ? fg?.gate3_setup?.code : null,
+      !g4Pass ? fg?.gate4_trade?.code : null,
+      !g5Pass ? fg?.gate5_execution?.code : null
+    ].filter(Boolean);
+
+    // 2. Check 2: Session Window (London Killzone 07:00-10:30 UTC, NY Killzone 12:30-16:00 UTC, or A+ Sweep+Displacement outside)
+    const utcHourFloat = nowDate.getUTCHours() + nowDate.getUTCMinutes() / 60;
+    const inLondonKillzone = utcHourFloat >= 7.0 && utcHourFloat <= 10.5;
+    const inNyKillzone = utcHourFloat >= 12.5 && utcHourFloat <= 16.0;
+    const inPrimeKillzone = inLondonKillzone || inNyKillzone;
+    const activeWindowLabel = inLondonKillzone
+      ? 'LONDON KILLZONE (07:00–10:30 UTC)'
+      : inNyKillzone
+        ? 'NY KILLZONE (12:30–16:00 UTC)'
+        : 'OFF-KILLZONE (A+ SWEEP + DISPLACEMENT REQUIRED)';
+
+    const sigReasoning = (activeSignal?.aiReasoning as any) || {};
+    const effectiveGrade = activeSignal ? (sigReasoning.signalGrade || setup?.grade || 'WAIT') : (setup?.grade || 'WAIT');
+    const hasSweepAndDisp = Boolean(
+      sigReasoning.priorSweepConfirmed ||
+      (setup?.fiveGates?.gate3_setup?.telemetry?.liquiditySweeps?.length > 0 &&
+       (setup?.fiveGates?.gate3_setup?.telemetry?.mss5mBuy ||
+        setup?.fiveGates?.gate3_setup?.telemetry?.mss5mSell ||
+        setup?.fiveGates?.gate3_setup?.telemetry?.bos15mBuy ||
+        setup?.fiveGates?.gate3_setup?.telemetry?.bos15mSell))
+    );
+    const isAPlusOverride = String(effectiveGrade).includes('A+') && hasSweepAndDisp;
+    const sessionWindowPassed = inPrimeKillzone || isAPlusOverride;
+
+    // 3. Check 3: Broker Spread vs. Stop Loss Distance (< 10% full size; > 10% -> -20% lot haircut; > $0.60 -> blocked)
+    const spread = Number(setup?.microstructure?.spread ?? 0);
+    const isLiquid = Boolean(setup?.microstructure?.isLiquid);
+    const entryPx = activeSignal ? Number(activeSignal.entryPrice) : Number(setup?.entryPrice || 0);
+    const slPx = activeSignal ? Number(activeSignal.stopLoss) : Number(setup?.stopLoss || 0);
+    const stopDistanceDollars = (entryPx > 0 && slPx > 0) ? parseFloat(Math.abs(entryPx - slPx).toFixed(2)) : 0;
+    const spreadToStopPct = (stopDistanceDollars > 0 && spread > 0)
+      ? parseFloat(((spread / stopDistanceDollars) * 100).toFixed(1))
+      : 0;
+    const spreadHaircutRequired = spreadToStopPct > 10.0;
+    const lotSizeMultiplier = !isLiquid || spread > 0.60 ? 0 : (spreadHaircutRequired ? 0.80 : 1.00);
+    const spreadCheckPassed = isLiquid && spread > 0 && spread <= 0.60;
+    const spreadStatusLabel = !isLiquid || spread <= 0
+      ? 'QUOTE SPREAD OFFLINE'
+      : spread > 0.60
+        ? `SPREAD EXCEEDED ($${spread.toFixed(2)} > $0.60)`
+        : spreadHaircutRequired
+          ? `HAIRCUT ACTIVE (${spreadToStopPct}% OF SL > 10% → -20% LOTS)`
+          : `OPTIMAL SPREAD (${spreadToStopPct}% OF SL ≤ 10% → 100% LOTS)`;
+
+    return {
+      allChecksCleared: all5GatesGreen && sessionWindowPassed && spreadCheckPassed,
+      check1_gates: {
+        passed: all5GatesGreen,
+        failingCodes,
+        detail: all5GatesGreen
+          ? 'All 5 Institutional Gates PASSED (Feed, Macro, Structure, Expectancy, Risk clear)'
+          : `Blocked by Gate(s): ${failingCodes.join(', ')}`
+      },
+      check2_session: {
+        passed: sessionWindowPassed,
+        inLondonKillzone,
+        inNyKillzone,
+        inPrimeKillzone,
+        isAPlusOverride,
+        activeWindowLabel,
+        utcTime: `${nowDate.getUTCHours().toString().padStart(2, '0')}:${nowDate.getUTCMinutes().toString().padStart(2, '0')} UTC`,
+        detail: inPrimeKillzone
+          ? `Active inside ${activeWindowLabel}`
+          : isAPlusOverride
+            ? 'Off-Killzone A+ Sweep + Displacement Override Confirmed'
+            : 'Outside London/NY Killzones (Awaiting Killzone or A+ Sweep + Displacement)'
+      },
+      check3_spread: {
+        passed: spreadCheckPassed,
+        spread,
+        maxSpreadAllowed: 0.60,
+        stopDistanceDollars,
+        spreadToStopPct,
+        maxNormalRatioPct: 10.0,
+        spreadHaircutRequired,
+        lotSizeMultiplier,
+        statusLabel: spreadStatusLabel
+      }
+    };
+  }
+
+  public computePhase1ForwardValidationStats() {
+    // Phase 1 Post-Cutover Epoch: 2026-11-26T18:00:00Z (Zero-Fallback 5-Phase Release)
+    const cutoverMs = Date.parse('2026-11-26T18:00:00.000Z');
+    const postCutoverTrades = this.recentTradesHistory.filter(t => t.timestamp >= cutoverMs);
+    const completedCount = postCutoverTrades.length;
+    const targetMilestone = 15;
+
+    const wins = postCutoverTrades.filter(t => t.result === 'WIN');
+    const losses = postCutoverTrades.filter(t => t.result === 'LOSS');
+    const scratches = postCutoverTrades.filter(t => t.result === 'SCRATCH');
+    const netRealizedR = parseFloat(postCutoverTrades.reduce((acc, t) => acc + (Number(t.pnlR) || 0), 0).toFixed(2));
+    const winRatePct = (wins.length + losses.length) > 0
+      ? Math.round((wins.length / (wins.length + losses.length)) * 100)
+      : null;
+
+    const utcDayStartMs = new Date().setUTCHours(0, 0, 0, 0);
+    const todayTrades = this.recentTradesHistory.filter(t => t.timestamp >= utcDayStartMs);
+    const todayNetR = parseFloat(todayTrades.reduce((acc, t) => acc + (Number(t.pnlR) || 0), 0).toFixed(2));
+    const todayFullLosses = todayTrades.filter(t => t.result === 'LOSS' && (Number(t.pnlR) || 0) <= -0.80).length;
+    const dailyCapTriggered = todayNetR <= -2.0 || todayFullLosses >= 2;
+
+    const p3 = this.computePhase3ScaleUpAudit();
+    const scaleUpUnlocked = p3.scaleUpUnlocked;
+
+    return {
+      phase: scaleUpUnlocked ? 'PHASE_3_FULL_PRODUCTION' : 'PHASE_1_FORWARD_VALIDATION',
+      cutoverTimestamp: '2026-11-26T18:00:00.000Z',
+      completedTrades: completedCount,
+      targetTrades: targetMilestone,
+      wins: wins.length,
+      losses: losses.length,
+      breakevens: scratches.length,
+      winRatePct,
+      netRealizedR,
+      targetNetR: 4.0,
+      targetWinRatePct: 55,
+      scaleUpUnlocked,
+      tierARiskPercent: scaleUpUnlocked ? 0.50 : 0.25,
+      tierAPlusRiskPercent: scaleUpUnlocked ? 1.00 : 0.50,
+      maxSlippageDollars: 0.60,
+      orderValidityHours: 4,
+      dailyLossCapPercent: 1.0,
+      dailyLossCapR: -2.0,
+      todayNetR,
+      todayFullLosses,
+      maxDailyFullLosses: 2,
+      dailyCapTriggered
+    };
   }
 
   @Get('gold/analysis')
@@ -6698,11 +7109,15 @@ Respond strictly with valid JSON:
     return {
       symbol: overview.symbol,
       currentPrice: overview.currentPrice,
+      activeSignal: overview.activeSignal || null,
+      activeSignals: (overview as any).activeSignals || (overview.activeSignal ? [overview.activeSignal] : []),
       entryPlan: overview.entryPlan,
       evaluatedSmcOptions: (overview.entryPlan as any)?.evaluatedSmcOptions || [],
       selectedEntryMethod: (overview.entryPlan as any)?.selectedEntryMethod || overview.entryPlan.selectedStrategy,
       gateAudit: overview.fiveGatesAudit,
       marketRegime: overview.marketRegime,
+      phase1Validation: (overview as any).phase1Validation,
+      phase2DeskCheck: (overview as any).phase2DeskCheck,
       finalValidationChecklist: overview.finalValidationChecklist
     };
   }
@@ -6714,6 +7129,7 @@ Respond strictly with valid JSON:
     return {
       symbol: overview.symbol,
       macro: overview.macro,
+      postNewsRecovery: (overview.macro as any)?.postNewsRecovery || null,
       sessionName: overview.sessionName
     };
   }
@@ -6748,6 +7164,9 @@ Respond strictly with valid JSON:
       symbol: overview.symbol,
       currentPrice: overview.currentPrice,
       riskPlan: overview.riskPlan,
+      phase1Validation: (overview as any).phase1Validation,
+      phase2DeskCheck: (overview as any).phase2DeskCheck,
+      phase3ScaleUp: (overview as any).phase3ScaleUp,
       activeSignal: overview.activeSignal
     };
   }
@@ -6914,6 +7333,7 @@ Respond strictly with valid JSON:
 
     return {
       metrics,
+      phase3ScaleUp: this.computePhase3ScaleUpAudit(),
       signals: mappedSignals
     };
   }
@@ -7901,9 +8321,17 @@ Respond strictly with valid JSON:
         this.logger.warn(`[LIFECYCLE] GoldSignalPerformance sync notice: ${perfErr.message}`);
       }
       this.recentTradesHistory.push({
-        id: signal.id, symbol: 'GOLD', direction: signal.direction,
+        id: signal.id,
+        symbol: 'GOLD',
+        direction: signal.direction,
         result: result.realizedR > 0 ? 'WIN' : result.realizedR < 0 ? 'LOSS' : 'SCRATCH',
-        pnlR: result.realizedR, timestamp: lastEvent.time
+        pnlR: result.realizedR,
+        timestamp: lastEvent.time,
+        model: reasoning.strategy || signal.strategyKey || reasoning.entryMethod || 'SMC_INSTITUTIONAL',
+        predictedWinProbPct: typeof signal.winProbability === 'number' && signal.winProbability > 0
+          ? signal.winProbability
+          : (reasoning.tradePath?.probTp1BeforeSl ? Math.round(Number(reasoning.tradePath.probTp1BeforeSl) * 100) : null),
+        closeReason: result.closeReason
       });
       if (this.recentTradesHistory.length > 50) this.recentTradesHistory.shift();
       this.lastStopLossHit = result.outcome === 'SL_HIT'
