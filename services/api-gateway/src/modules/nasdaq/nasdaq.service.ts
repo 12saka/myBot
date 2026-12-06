@@ -17,7 +17,45 @@ export class NasdaqService {
     private readonly prisma: PrismaService,
     private readonly notificationsGateway: NotificationsGateway
   ) {
-    this.aiServiceUrl = process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000';
+    let rawUrl = (process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000').trim().replace(/\/+$/, '');
+    if (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://')) {
+      rawUrl = (rawUrl.includes('localhost') || rawUrl.includes('127.0.0.1') || rawUrl.includes(':8000'))
+        ? `http://${rawUrl}`
+        : `https://${rawUrl}`;
+    }
+    this.aiServiceUrl = rawUrl;
+  }
+
+  private async fetchAiService(path: string, timeoutMs = 45_000): Promise<Response> {
+    const url = `${this.aiServiceUrl}${path}`;
+    const apiKey = process.env.AI_SERVICE_API_KEY || 'internal-secret-key';
+    let lastErr: any = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-AI-API-Key': apiKey
+          },
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if ((res.status === 502 || res.status === 503) && attempt < 2) {
+          this.logger.warn(`[NASDAQ] AI-Service returned ${res.status} (Render cold start?). Retrying in 3s...`);
+          await new Promise((r) => setTimeout(r, 3000));
+          continue;
+        }
+        return res;
+      } catch (err: any) {
+        lastErr = err;
+        if (attempt < 2) {
+          this.logger.warn(`[NASDAQ] AI-Service fetch attempt ${attempt} failed (${err?.cause?.message || err.message}). Retrying in 3s...`);
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+      }
+    }
+    const detail = lastErr?.cause?.message || lastErr?.message || 'Unknown network error';
+    throw new Error(`${detail} (url=${url})`);
   }
 
   private static readonly MAX_DAILY_US100_SIGNALS = 4;
@@ -35,13 +73,7 @@ export class NasdaqService {
         params.set('force_refresh', 'true');
       }
       const qs = params.toString() ? `?${params.toString()}` : '';
-      const response = await fetch(`${this.aiServiceUrl}/engines/nasdaq/overview${qs}`, {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-AI-API-Key': process.env.AI_SERVICE_API_KEY || 'internal-secret-key'
-        }
-      });
+      const response = await this.fetchAiService(`/engines/nasdaq/overview${qs}`);
 
       if (!response.ok) {
         const errBody = await response.text().catch(() => '');
@@ -189,13 +221,7 @@ export class NasdaqService {
   async getAccuracyAudit(forceRefresh = false): Promise<any> {
     try {
       const qs = forceRefresh ? '?force_refresh=true' : '';
-      const response = await fetch(`${this.aiServiceUrl}/engines/nasdaq/accuracy-audit${qs}`, {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-AI-API-Key': process.env.AI_SERVICE_API_KEY || 'internal-secret-key'
-        }
-      });
+      const response = await this.fetchAiService(`/engines/nasdaq/accuracy-audit${qs}`, 60_000);
       if (!response.ok) {
         throw new Error(`AI-Service accuracy-audit returned HTTP ${response.status}`);
       }
@@ -235,10 +261,7 @@ export class NasdaqService {
       });
       if (openSignals.length === 0) return;
 
-      const resp = await fetch(`${this.aiServiceUrl}/engines/nasdaq/replay-bars?resolution=5m`, {
-        method: 'GET',
-        headers: { 'X-AI-API-Key': process.env.AI_SERVICE_API_KEY || 'internal-secret-key' }
-      });
+      const resp = await this.fetchAiService('/engines/nasdaq/replay-bars?resolution=5m', 20_000);
       if (!resp.ok) return;
       const payload = await resp.json();
       const bars: LifecycleBar[] = Array.isArray(payload?.bars) ? payload.bars : [];

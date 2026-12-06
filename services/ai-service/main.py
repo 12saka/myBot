@@ -19,6 +19,7 @@ else:
     print("[AI-Service] WARNING: Could not find .env file in any search path")
 
 from fastapi import FastAPI, HTTPException, Depends, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security.api_key import APIKeyHeader
 from pydantic import BaseModel
@@ -43,6 +44,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    import traceback
+    tb = traceback.format_exc()
+    print(f"[AI-Service] Unhandled exception on {request.url.path}: {exc}\n{tb}")
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Unhandled AI-Service error on {request.url.path}: {type(exc).__name__}: {str(exc)}"}
+    )
 
 # Mount independent NASDAQ (US100) Quantitative Engine router (/engines/nasdaq/*)
 try:
