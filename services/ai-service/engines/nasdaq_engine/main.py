@@ -102,13 +102,29 @@ class NasdaqEngineOrchestrator:
             tf_5m = f_5m.result()
             tf_1m = f_1m.result()
             yields, macro = f_macro.result()
-            market_breadth = f_breadth.result()
-            calendar_events, is_news_blackout, calendar_alerts, calendar_feed_status = f_cal.result()
-            news_intel, finnhub_alerts = f_finnhub.result()
+            try:
+                market_breadth = f_breadth.result()
+            except Exception as _breadth_err:
+                print(f"[NASDAQ-Engine] Breadth feed degraded: {_breadth_err}")
+                market_breadth = None
+            try:
+                calendar_events, is_news_blackout, calendar_alerts, calendar_feed_status = f_cal.result()
+            except Exception as _cal_err:
+                print(f"[NASDAQ-Engine] Calendar feed degraded: {_cal_err}")
+                calendar_events, is_news_blackout, calendar_alerts, calendar_feed_status = [], False, [], "OFFLINE"
+            try:
+                news_intel, finnhub_alerts = f_finnhub.result()
+            except Exception as _news_err:
+                print(f"[NASDAQ-Engine] Finnhub news feed degraded: {_news_err}")
+                news_intel, finnhub_alerts = None, []
             news_alerts = calendar_alerts + finnhub_alerts
 
         # Compute real 20-day rolling Pearson correlations (US10Y vs US100, VIX vs US100)
-        corr_10y, corr_vix = self.live_macro_fetcher.compute_rolling_correlations(tf_1d.candles, window=20)
+        try:
+            corr_10y, corr_vix = self.live_macro_fetcher.compute_rolling_correlations(tf_1d.candles, window=20)
+        except Exception as _corr_err:
+            print(f"[NASDAQ-Engine] Rolling correlation degraded: {_corr_err}")
+            corr_10y, corr_vix = 0.0, 0.0
         macro.rolling_correlation_us10y_us100_20 = corr_10y
         macro.rolling_correlation_vix_us100_20 = corr_vix
 

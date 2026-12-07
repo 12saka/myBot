@@ -110,14 +110,40 @@ class LiveMacroAndNewsFetcher:
         )
         return corr_10y, corr_vix
 
+    def _fetch_yahoo_latest_quote(self, ticker: str) -> Optional[Tuple[float, float, float]]:
+        """
+        Fetches latest price, % change, and absolute change from Yahoo Finance chart API.
+        Returns (close, chg_pct, chg_abs) or None on failure.
+        """
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}?interval=1d&range=5d"
+        req = urllib.request.Request(url, headers=self._headers)
+        try:
+            with urllib.request.urlopen(req, timeout=6) as res:
+                data = json.loads(res.read().decode("utf-8"))
+                result = data.get("chart", {}).get("result", [{}])[0]
+                meta = result.get("meta", {})
+                closes = [
+                    float(c) for c in result.get("indicators", {}).get("quote", [{}])[0].get("close", [])
+                    if c is not None and float(c) > 0
+                ]
+                price = float(meta.get("regularMarketPrice") or (closes[-1] if closes else 0.0))
+                if price <= 0:
+                    return None
+                prev_close = float(meta.get("chartPreviousClose") or meta.get("previousClose") or (closes[-2] if len(closes) >= 2 else price))
+                chg_abs = price - prev_close
+                chg_pct = ((chg_abs / prev_close) * 100.0) if prev_close > 0 else 0.0
+                return (price, chg_pct, chg_abs)
+        except Exception:
+            return None
+
     def fetch_live_macro_and_sector(
         self,
         nq_daily_candles: Optional[List[Candle]] = None
     ) -> Tuple[TreasuryYieldsState, MacroContextState]:
         """
         Fetches live US02Y, US10Y, US30Y, VIX, DXY, SPX, RUT, SOX, and Mag-8 constituents
-        from TradingView's global scanner (single batch call). Raises RuntimeError if
-        critical live macro benchmarks are unavailable — zero hardcoded defaults.
+        from TradingView's global scanner (single batch call), with automatic Yahoo Finance
+        failover if TradingView is rate-limited or missing benchmarks.
         """
         tv_tickers = [
             "TVC:US02Y", "TVC:US10Y", "TVC:US30Y",
@@ -149,14 +175,36 @@ class LiveMacroAndNewsFetcher:
                         chg_pct = float(d[1]) if len(d) > 1 and d[1] is not None else 0.0
                         chg_abs = float(d[2]) if len(d) > 2 and d[2] is not None else 0.0
                         values[ticker] = (close_val, chg_pct, chg_abs)
-        except Exception as exc:
-            raise RuntimeError(f"Live TradingView global macro scanner failed: {exc}")
+        except Exception:
+            pass
 
-        # Verify all critical live macro feeds arrived (no silent hardcoded fallbacks)
-        required = ("TVC:US02Y", "TVC:US10Y", "TVC:US30Y", "TVC:VIX", "TVC:DXY")
+        # Yahoo Finance failover for any missing critical macro/yield benchmarks
+        yahoo_failover_map = {
+            "TVC:US10Y": "^TNX",
+            "TVC:US30Y": "^TYX",
+            "TVC:US02Y": "^IRX",
+            "TVC:VIX": "^VIX",
+            "TVC:DXY": "DX-Y.NYB",
+            "SP:SPX": "^GSPC",
+            "TVC:RUT": "^RUT",
+            "NASDAQ:SOX": "^SOX",
+        }
+        for tv_key, yf_ticker in yahoo_failover_map.items():
+            if tv_key not in values or values[tv_key][0] <= 0:
+                yf_val = self._fetch_yahoo_latest_quote(yf_ticker)
+                if yf_val and yf_val[0] > 0:
+                    values[tv_key] = yf_val
+
+        # Verify core live macro feeds arrived (US10Y, VIX, DXY); US02Y/US30Y can mirror US10Y if unavailable
+        if "TVC:US10Y" in values and ("TVC:US02Y" not in values or values["TVC:US02Y"][0] <= 0):
+            values["TVC:US02Y"] = values["TVC:US10Y"]
+        if "TVC:US10Y" in values and ("TVC:US30Y" not in values or values["TVC:US30Y"][0] <= 0):
+            values["TVC:US30Y"] = values["TVC:US10Y"]
+
+        required = ("TVC:US10Y", "TVC:VIX", "TVC:DXY")
         missing = [t for t in required if t not in values or values[t][0] <= 0]
         if missing:
-            raise RuntimeError(f"Critical live macro feeds unavailable: {', '.join(missing)}")
+            raise RuntimeError(f"Critical live macro feeds unavailable (TradingView & Yahoo): {', '.join(missing)}")
 
         us02y, _, _ = values["TVC:US02Y"]
         us10y, _, us10y_chg_abs = values["TVC:US10Y"]

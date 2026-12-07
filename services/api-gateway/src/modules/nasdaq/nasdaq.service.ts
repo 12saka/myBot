@@ -77,7 +77,14 @@ export class NasdaqService {
 
       if (!response.ok) {
         const errBody = await response.text().catch(() => '');
-        throw new Error(`AI-Service returned HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 200)}` : ''}`);
+        let detail = errBody;
+        try {
+          const parsed = JSON.parse(errBody);
+          if (parsed?.detail) {
+            detail = typeof parsed.detail === 'string' ? parsed.detail : JSON.stringify(parsed.detail);
+          }
+        } catch {}
+        throw new Error(`AI-Service returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 240)}` : ''}`);
       }
 
       const data = await response.json();

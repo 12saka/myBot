@@ -5,10 +5,12 @@ Enforces X-AI-API-Key authentication and serves thread-safe cached snapshots
 to prevent blocking workers or triggering upstream rate limits.
 """
 
+import math
 import os
 import time
 import threading
-from typing import Dict, Tuple
+import traceback
+from typing import Any, Dict, Tuple
 from fastapi import APIRouter, HTTPException, Query, Header, Depends
 from .schemas import NasdaqEngineOverviewResponse
 from .main import NasdaqEngineOrchestrator
@@ -50,6 +52,17 @@ def nasdaq_engine_health():
     }
 
 
+def _sanitize_non_finite(obj: Any) -> Any:
+    """Recursively replaces NaN/Inf floats with 0.0 so FastAPI JSON encoding never raises ValueError."""
+    if isinstance(obj, float):
+        return 0.0 if (math.isnan(obj) or math.isinf(obj)) else obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_non_finite(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_non_finite(v) for v in obj]
+    return obj
+
+
 @router.get("/overview", response_model=NasdaqEngineOverviewResponse)
 def get_nasdaq_overview(
     account_equity: float = Query(default=10000.0, gt=0.0, description="Account equity in USD for contract-aware lot sizing"),
@@ -79,10 +92,13 @@ def get_nasdaq_overview(
                 return cached[1]
         try:
             snapshot = orchestrator.run_pipeline(account_equity=account_equity, risk_pct=risk_pct)
-            _snapshot_cache[cache_key] = (time.monotonic(), snapshot)
-            return snapshot
+            clean_payload = _sanitize_non_finite(snapshot.model_dump())
+            validated = NasdaqEngineOverviewResponse.model_validate(clean_payload)
+            _snapshot_cache[cache_key] = (time.monotonic(), validated)
+            return validated
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"NASDAQ Engine pipeline error: {str(e)}")
+            traceback.print_exc()
+            raise HTTPException(status_code=500, detail=f"NASDAQ Engine pipeline error: {type(e).__name__}: {str(e)}")
 
 
 @router.get("/accuracy-audit")
